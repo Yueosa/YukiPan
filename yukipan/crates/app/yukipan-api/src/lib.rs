@@ -1,6 +1,7 @@
 //! YukiPan HTTP 接口: 路由、wire 类型与鉴权/限流中间件。
 
 mod auth;
+pub mod blobs;
 mod error;
 pub mod fs;
 pub mod guest;
@@ -37,6 +38,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
         .route("/api/quota", get(quota::quota))
+        .route("/api/blobs/check", post(blobs::check))
         .route("/api/fs/list", get(fs::list))
         .route("/api/fs/mkdir", post(fs::mkdir))
         .route("/api/fs/move", post(fs::move_entry))
@@ -50,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/fs/instant", post(fs::instant))
         .route("/api/fs/download", get(fs::download))
         .route("/api/fs/preview", get(fs::preview))
+        .route("/api/fs/thumb", get(fs::thumb))
         // 图床: 公开读
         .route("/api/albums", get(images::list_albums))
         .route("/api/images/list", get(images::list_images))
@@ -57,6 +60,7 @@ pub fn router(state: AppState) -> Router {
         // 图床: 登录管理
         .route("/api/albums", post(images::create_album))
         .route("/api/albums/delete", post(images::delete_album))
+        .route("/api/albums/filenames", get(images::list_album_filenames))
         .route(
             "/api/images/upload",
             post(images::upload).layer(DefaultBodyLimit::disable()),
@@ -65,6 +69,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/images/delete", post(images::delete_image))
         .route("/api/images/tags", post(images::set_tags))
         .route("/api/images/share", post(images::share))
+        .route("/api/images/share-dir", post(images::share_dir))
+        .route("/api/images/share-batch", post(images::share_batch))
         // 访客: 匿名上传 (限流走 Limiter, 摘默认 body 限制, 50MB 档在 handler 里卡)
         .route(
             "/api/guest/upload",
@@ -75,9 +81,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guest/delete", post(guest::delete))
         .route("/api/guest/clear", post(guest::clear))
         .route("/api/guest/share", post(guest::share))
-        // 访客密钥门: verify 公开, keys 管理要登录
+        .route("/api/guest/bind-key", post(guest::bind_key))
+        .route(
+            "/api/guest/admin-upload",
+            post(guest::admin_upload).layer(DefaultBodyLimit::disable()),
+        )
+        // 访客密钥门: verify / key-files 公开 (凭密钥头), keys 管理要登录
         .route("/api/guest/verify", post(guest::verify))
+        .route("/api/guest/key-files", get(guest::key_files))
         .route("/api/guest/keys", get(guest::list_keys).post(guest::create_key))
+        .route("/api/guest/keys/rename", post(guest::rename_key))
         .route("/api/guest/keys/revoke", post(guest::revoke_key))
         .with_state(state)
 }
@@ -178,8 +191,19 @@ mod tests {
             ),
             ("POST", "/api/guest/clear", Body::empty()),
             ("POST", "/api/guest/share", Body::from(r#"{"path":"a.txt"}"#)),
+            (
+                "POST",
+                "/api/guest/bind-key",
+                Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000","key_id":null}"#),
+            ),
+            ("POST", "/api/guest/admin-upload", Body::empty()),
             ("GET", "/api/guest/keys", Body::empty()),
             ("POST", "/api/guest/keys", Body::from(r#"{"ttl":"1h"}"#)),
+            (
+                "POST",
+                "/api/guest/keys/rename",
+                Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000","note":"n"}"#),
+            ),
             (
                 "POST",
                 "/api/guest/keys/revoke",
@@ -229,6 +253,14 @@ mod tests {
                 Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000","tags":[]}"#),
             ),
             ("POST", "/api/images/share", Body::from(r#"{"path":"a.png"}"#)),
+            ("POST", "/api/images/share-dir", Body::from(r#"{"path":"a"}"#)),
+            ("POST", "/api/images/share-batch", Body::from(r#"{"paths":["a.png"]}"#)),
+            (
+                "GET",
+                "/api/albums/filenames?album_id=00000000-0000-0000-0000-000000000000",
+                Body::empty(),
+            ),
+            ("POST", "/api/blobs/check", Body::from(r#"{"hashes":[]}"#)),
         ];
         for (method, uri, body) in cases {
             let resp = router(test_state())
@@ -262,6 +294,7 @@ mod tests {
             ),
             ("GET", "/api/fs/download?path=a", Body::empty()),
             ("GET", "/api/fs/preview?path=a", Body::empty()),
+            ("GET", "/api/fs/thumb?path=a", Body::empty()),
         ];
         for (method, uri, body) in cases {
             let mut req = Request::builder().method(method).uri(uri);

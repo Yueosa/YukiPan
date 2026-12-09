@@ -28,6 +28,8 @@ pub struct GuestRef {
     pub key_id: Option<Uuid>,
     /// 密钥短码 (联查带出, 管理列表展示用)。
     pub key_code: Option<String>,
+    /// 密钥名称/备注 (联查带出, 展示用)。
+    pub key_note: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
@@ -41,6 +43,7 @@ pub(crate) type GuestRow = (
     IpAddr,
     Uuid,
     Option<Uuid>,
+    Option<String>,
     Option<String>,
     DateTime<Utc>,
     DateTime<Utc>,
@@ -57,13 +60,14 @@ pub(crate) fn row_to_guest(r: GuestRow) -> GuestRef {
         charged_to: r.6,
         key_id: r.7,
         key_code: r.8,
-        created_at: r.9,
-        expires_at: r.10,
+        key_note: r.9,
+        created_at: r.10,
+        expires_at: r.11,
     }
 }
 
 pub(crate) const GUEST_SELECT: &str =
-    "SELECT g.id, g.public_name, g.orig_name, g.sha256, g.size, g.source_ip, g.charged_to, g.key_id, k.code, g.created_at, g.expires_at
+    "SELECT g.id, g.public_name, g.orig_name, g.sha256, g.size, g.source_ip, g.charged_to, g.key_id, k.code, k.note, g.created_at, g.expires_at
      FROM guest_refs g LEFT JOIN guest_keys k ON k.id = g.key_id";
 
 impl BlobStore {
@@ -90,11 +94,16 @@ impl BlobStore {
         key_id: Option<Uuid>,
         expires_at: DateTime<Utc>,
     ) -> Result<GuestRef> {
+        // 当绑定了密钥时, 在插入语句内原子复核该密钥仍未吊销且未过期 (防上传途中被吊销的 TOCTOU 竞态)。
         let row = sqlx::query_as::<_, GuestRow>(
             "INSERT INTO guest_refs (public_name, orig_name, sha256, size, source_ip, charged_to, key_id, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8
+             WHERE $7::uuid IS NULL OR EXISTS (
+                 SELECT 1 FROM guest_keys
+                 WHERE id = $7 AND revoked_at IS NULL AND expires_at > now()
+             )
              RETURNING id, public_name, orig_name, sha256, size, source_ip, charged_to, key_id,
-                       NULL::TEXT, created_at, expires_at",
+                       NULL::TEXT, NULL::TEXT, created_at, expires_at",
         )
         .bind(public_name)
         .bind(orig_name)
@@ -104,7 +113,7 @@ impl BlobStore {
         .bind(charged_to)
         .bind(key_id)
         .bind(expires_at)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| {
             if let sqlx::Error::Database(db) = &e
@@ -114,9 +123,13 @@ impl BlobStore {
             }
             StoreError::Db(e)
         })?;
+        let Some(row) = row else {
+            return Err(StoreError::GuestKeyRevoked);
+        };
         let mut r = row_to_guest(row);
-        // key_code 由 list/联查带出; 插入路径调用方自己拿着 code, 不必再联查。
+        // key_code/key_note 由 list/联查带出; 插入路径调用方自己拿着 key 信息, 不必再联查。
         r.key_code = None;
+        r.key_note = None;
         Ok(r)
     }
 
@@ -166,11 +179,37 @@ impl BlobStore {
         let Some(r) = row.map(row_to_guest) else {
             return Ok(None);
         };
-        sqlx::query("DELETE FROM guest_refs WHERE id = $1")
+        let affected = sqlx::query("DELETE FROM guest_refs WHERE id = $1")
             .bind(id)
             .execute(&self.pool)
-            .await?;
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Ok(None);
+        }
         Ok(Some(r))
+    }
+
+    /// 绑定或解绑访客文件的临时密钥 (同时同步过期时间), 返回更新后的记录。
+    pub async fn bind_guest_ref_key(
+        &self,
+        id: Uuid,
+        key_id: Option<Uuid>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Option<GuestRef>> {
+        let affected = sqlx::query(
+            "UPDATE guest_refs SET key_id = $2, expires_at = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(key_id)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Ok(None);
+        }
+        self.get_guest_ref(id).await
     }
 
     /// 全量 (一键清空 / 清扫前的枚举)。

@@ -20,10 +20,15 @@ pub enum LimitError {
     Redis(#[from] redis::RedisError),
 }
 
-/// INCR + 首次命中上 TTL 的原子 Lua (避免 INCR 后崩溃留下永不过期的 key)。
+/// INCR + 首次命中上 TTL 的原子 Lua (避免 INCR 后崩溃留下永不过期的 key, 且 0 增量不重置窗口)。
 const INCR_LUA: &str = r#"
-local c = redis.call('INCRBY', KEYS[1], ARGV[1])
-if c == tonumber(ARGV[1]) then
+local delta = tonumber(ARGV[1])
+if delta == 0 then
+    local cur = redis.call('GET', KEYS[1])
+    return cur and tonumber(cur) or 0
+end
+local c = redis.call('INCRBY', KEYS[1], delta)
+if redis.call('PTTL', KEYS[1]) < 0 then
     redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
 return c

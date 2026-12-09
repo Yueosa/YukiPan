@@ -60,13 +60,18 @@ pub fn normalize_code(input: &str) -> Option<String> {
     }
 }
 
-/// 生成一个短码 (OsRng)。
+/// 生成一个短码 (OsRng + 拒绝采样消除 256 % 31 的轻微模偏差)。
 fn generate_code() -> String {
-    let mut buf = [0u8; CODE_LEN];
-    OsRng.fill_bytes(&mut buf);
-    buf.iter()
-        .map(|b| CODE_ALPHABET[(b % CODE_ALPHABET.len() as u8) as usize] as char)
-        .collect()
+    let limit = (256usize / CODE_ALPHABET.len()) * CODE_ALPHABET.len(); // 248
+    let mut out = String::with_capacity(CODE_LEN);
+    let mut byte = [0u8; 1];
+    while out.len() < CODE_LEN {
+        OsRng.fill_bytes(&mut byte);
+        if (byte[0] as usize) < limit {
+            out.push(CODE_ALPHABET[(byte[0] as usize) % CODE_ALPHABET.len()] as char);
+        }
+    }
+    out
 }
 
 impl BlobStore {
@@ -141,15 +146,39 @@ impl BlobStore {
             .collect())
     }
 
-    /// 吊销密钥: 置 revoked_at, 并删掉该密钥全部指向 (行级)。
-    /// 返回被删的指向行 (调用方走 finish_guest_ref_delete 做盘上/账本/blob 收尾)。
-    /// 不存在报 [`StoreError::GuestKeyNotFound`], 已吊销报 [`StoreError::GuestKeyRevoked`]。
-    pub async fn revoke_guest_key(&self, id: Uuid) -> Result<Vec<GuestRef>> {
+    /// 按 id 查密钥 (不限是否有效, 供绑定与改名校验用)。
+    pub async fn get_guest_key_by_id(&self, id: Uuid) -> Result<Option<GuestKey>> {
         let row = sqlx::query_as::<_, KeyRow>(crate::sql_safe(format!(
             "{KEY_SELECT} WHERE id = $1"
         )))
         .bind(id)
         .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_key))
+    }
+
+    /// 修改密钥名称/备注。
+    pub async fn rename_guest_key(&self, id: Uuid, note: &str) -> Result<GuestKey> {
+        let row = sqlx::query_as::<_, KeyRow>(
+            "UPDATE guest_keys SET note = $2 WHERE id = $1
+             RETURNING id, code, note, created_at, expires_at, revoked_at",
+        )
+        .bind(id)
+        .bind(note)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(row_to_key).ok_or(StoreError::GuestKeyNotFound)
+    }
+
+    /// 吊销密钥: 单事务原子置 revoked_at + 级联删该密钥全部指向 (防并发重复吊销与上传竞态)。
+    /// 返回被删的指向行 (调用方走 finish_guest_ref_delete 做盘上/账本/blob 收尾)。
+    pub async fn revoke_guest_key(&self, id: Uuid) -> Result<Vec<GuestRef>> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query_as::<_, KeyRow>(crate::sql_safe(format!(
+            "{KEY_SELECT} WHERE id = $1 FOR UPDATE"
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(key) = row.map(row_to_key) else {
             return Err(StoreError::GuestKeyNotFound);
@@ -159,23 +188,30 @@ impl BlobStore {
         }
         sqlx::query("UPDATE guest_keys SET revoked_at = now() WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        // 逐行走标准删除 (行没了才算指向消失), 收尾由调用方复用流水线。
-        let refs = self.list_guest_refs_by_key(id).await?;
-        let mut deleted = Vec::with_capacity(refs.len());
-        for r in refs {
-            if let Some(r) = self.delete_guest_ref(r.id).await? {
-                deleted.push(r);
-            }
-        }
-        Ok(deleted)
+        let rows = sqlx::query_as::<_, crate::guest::GuestRow>(
+            "WITH deleted AS (
+                 DELETE FROM guest_refs WHERE key_id = $1
+                 RETURNING id, public_name, orig_name, sha256, size, source_ip, charged_to, key_id, created_at, expires_at
+             )
+             SELECT d.id, d.public_name, d.orig_name, d.sha256, d.size, d.source_ip, d.charged_to,
+                    d.key_id, $2::TEXT, $3::TEXT, d.created_at, d.expires_at
+             FROM deleted d",
+        )
+        .bind(id)
+        .bind(&key.code)
+        .bind(&key.note)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(crate::guest::row_to_guest).collect())
     }
 
-    /// 某密钥的全部指向 (吊销级联用)。
-    async fn list_guest_refs_by_key(&self, key_id: Uuid) -> Result<Vec<GuestRef>> {
+    /// 某密钥下的全部访客指向 (供持密钥访客查看该密钥绑定的文件, 按时间倒序)。
+    pub async fn list_guest_refs_by_key(&self, key_id: Uuid) -> Result<Vec<GuestRef>> {
         let rows = sqlx::query_as::<_, crate::guest::GuestRow>(crate::sql_safe(format!(
-            "{} WHERE g.key_id = $1 ORDER BY g.created_at",
+            "{} WHERE g.key_id = $1 ORDER BY g.created_at DESC, g.id DESC",
             crate::guest::GUEST_SELECT
         )))
         .bind(key_id)

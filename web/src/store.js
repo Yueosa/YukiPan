@@ -7,15 +7,21 @@ export const auth = reactive({
   ready: false,
 })
 
-// 路由守卫首次进受保护页时调用; 401 属正常 (未登录), 不触发跳登录回调。
-export async function initAuth() {
-  try {
-    auth.user = await api.get('/api/auth/me', undefined, { skipAuthRedirect: true })
-  } catch {
-    auth.user = null
-  } finally {
-    auth.ready = true
-  }
+let initPromise = null
+
+// 路由守卫首次进受保护页时调用; 缓存单例 Promise 防并发双请求; 401 属正常 (未登录), 不触发跳登录回调。
+export function initAuth() {
+  if (initPromise) return initPromise
+  initPromise = (async () => {
+    try {
+      auth.user = await api.get('/api/auth/me', undefined, { skipAuthRedirect: true })
+    } catch {
+      auth.user = null
+    } finally {
+      auth.ready = true
+    }
+  })()
+  return initPromise
 }
 
 export async function logout() {

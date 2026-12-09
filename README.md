@@ -34,7 +34,11 @@
 
 **Frontend (Vue)**
 * `Vue 3` + `Vite` + `vue-router`，零 UI 框架，手写 CSS
-* XHR 上传进度、分块 SHA-256 秒传尝试
+* XHR 上传进度、分块 SHA-256 秒传与查重、文件夹递归上传与冲突弹窗、多选批量分享到图床相册
+
+**Mobile (Flutter)**
+* `mobile/` — Android 优先（兼支持 Linux 桌面端），与 Web 端功能全对等（私有存储 / 公开图床 / 访客空间与密钥管理）
+* 原生手机相册按文件夹批量/整册上传、Android 系统「分享到 YukiPan」直传、SHA-256 秒传与重名/已存在内容预检弹窗（详见 [mobile/README.md](./mobile/README.md)）
 
 **Infrastructure**
 * PostgreSQL + Redis + Nginx + systemd（见 `ops/`）

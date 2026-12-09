@@ -168,7 +168,7 @@ impl Store {
         }))
     }
 
-    async fn find_album_by_name(&self, user_id: Uuid, name: &str) -> Result<Option<Album>> {
+    pub async fn find_album_by_name(&self, user_id: Uuid, name: &str) -> Result<Option<Album>> {
         let row = sqlx::query_as::<_, (Uuid, Uuid, String, bool)>(
             "SELECT id, user_id, name, is_default FROM albums
              WHERE user_id = $1 AND name = $2",
@@ -183,6 +183,82 @@ impl Store {
             name: r.2,
             is_default: r.3,
         }))
+    }
+
+    /// 按名查找或新建相册，返回 `(album, created)`。
+    pub async fn find_or_create_album(&self, user_id: Uuid, name: &str) -> Result<(Album, bool)> {
+        if let Some(a) = self.find_album_by_name(user_id, name).await? {
+            return Ok((a, false));
+        }
+        match self.create_album(user_id, name).await {
+            Ok(a) => Ok((a, true)),
+            Err(StoreError::AlbumNameTaken) => {
+                let a = self
+                    .find_album_by_name(user_id, name)
+                    .await?
+                    .expect("并发冲突后同名相册必然存在");
+                Ok((a, false))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 按 id 取单个相册摘要（图片数 + 封面）。
+    pub async fn get_album_summary(&self, album_id: Uuid) -> Result<Option<AlbumSummary>> {
+        let row = sqlx::query_as::<_, (Uuid, String, bool, i64, Option<String>)>(
+            "SELECT a.id, a.name, a.is_default, COUNT(i.id),
+                    (SELECT i2.public_name FROM image_refs i2
+                     WHERE i2.album_id = a.id ORDER BY i2.created_at DESC LIMIT 1)
+             FROM albums a LEFT JOIN image_refs i ON i.album_id = a.id
+             WHERE a.id = $1
+             GROUP BY a.id",
+        )
+        .bind(album_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| AlbumSummary {
+            id: r.0,
+            name: r.1,
+            is_default: r.2,
+            image_count: r.3 as u64,
+            cover: r.4,
+        }))
+    }
+
+    /// 列出指定相册内全部图片的原始文件名 (重名预检用, 限本人)。
+    pub async fn list_album_orig_names(&self, user_id: Uuid, album_id: Uuid) -> Result<Vec<String>> {
+        if !self.album_owned(user_id, album_id).await? {
+            return Err(StoreError::AlbumNotFound);
+        }
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT orig_name FROM image_refs WHERE album_id = $1 ORDER BY created_at DESC")
+                .bind(album_id)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().map(|(n,)| n).collect())
+    }
+
+    /// 批量按 hash 查当前用户在图床中已存在的图片 `(sha256, album_id, album_name, orig_name)`。
+    pub async fn find_images_by_hashes(
+        &self,
+        user_id: Uuid,
+        hashes: &[String],
+    ) -> Result<Vec<(String, Uuid, String, String)>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, Uuid, String, String)> = sqlx::query_as(
+            "SELECT i.sha256, i.album_id, a.name, i.orig_name
+             FROM image_refs i
+             JOIN albums a ON a.id = i.album_id
+             WHERE a.user_id = $1 AND i.sha256 = ANY($2)
+             ORDER BY i.created_at DESC",
+        )
+        .bind(user_id)
+        .bind(hashes)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     /// 公开: 全部相册 (单用户应用, 就是 owner 的册), 带图片数与封面。
@@ -231,19 +307,30 @@ impl Store {
         if n > 0 {
             return Err(StoreError::AlbumNotEmpty);
         }
-        sqlx::query("DELETE FROM albums WHERE id = $1")
-            .bind(album_id)
-            .execute(&self.pool)
-            .await?;
+        let deleted = sqlx::query(
+            "DELETE FROM albums
+             WHERE id = $1 AND user_id = $2 AND NOT is_default
+               AND NOT EXISTS (SELECT 1 FROM image_refs WHERE album_id = albums.id)",
+        )
+        .bind(album_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if deleted == 0 {
+            return Err(StoreError::AlbumNotEmpty);
+        }
         Ok(())
     }
 
-    /// 公开: 全部标签 (单用户应用), 带使用次数, 给墙上筛选用。
+    /// 公开: 全部标签 (单用户应用), 带使用次数, 仅返回当前仍在使用的标签。
     pub async fn list_tags(&self) -> Result<Vec<TagSummary>> {
         let rows = sqlx::query_as::<_, (Uuid, String, i64)>(
             "SELECT t.id, t.name, COUNT(it.image_id)
-             FROM tags t LEFT JOIN image_tags it ON it.tag_id = t.id
-             GROUP BY t.id ORDER BY t.name",
+             FROM tags t JOIN image_tags it ON it.tag_id = t.id
+             GROUP BY t.id
+             HAVING COUNT(it.image_id) > 0
+             ORDER BY t.name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -396,10 +483,14 @@ impl Store {
         if !self.album_owned(user_id, image.album_id).await? {
             return Err(StoreError::ImageNotFound);
         }
-        sqlx::query("DELETE FROM image_refs WHERE id = $1")
+        let affected = sqlx::query("DELETE FROM image_refs WHERE id = $1")
             .bind(image_id)
             .execute(&self.pool)
-            .await?;
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(StoreError::ImageNotFound);
+        }
         Ok(image)
     }
 

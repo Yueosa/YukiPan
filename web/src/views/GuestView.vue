@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { xhrUpload } from '../upload'
 import { auth, toast, absoluteUrl, copyText, initAuth } from '../store'
@@ -9,15 +9,17 @@ import LinkCard from '../components/LinkCard.vue'
 import Countdown from '../components/Countdown.vue'
 import Modal from '../components/Modal.vue'
 
-const MAX_FILE = 50 * 1024 * 1024 // 50MB, 前端先挡; 后端 413 的 message 也会透出
-const KEY_STORE = 'yukipan_guest_key' // sessionStorage: 标签页内有效
+const MAX_FILE = 50 * 1024 * 1024 // 50MB
+const KEY_STORE = 'yukipan_guest_key'
 
-// ---------- 密钥门 ----------
+// ---------- 密钥门（未登录访客或管理员切换到「访客视角」时使用） ----------
 const gate = reactive({
-  checking: true, // 进门先恢复/复核本标签页存过的密钥
+  checking: true,
   entered: false,
   code: '',
+  note: '',
   expiresAt: '',
+  keyFiles: [], // 绑定在此密钥下的文件，持密钥访客可直接浏览下载
   input: '',
   error: '',
   busy: false,
@@ -35,7 +37,25 @@ function clearKey() {
   sessionStorage.removeItem(KEY_STORE)
   gate.entered = false
   gate.code = ''
+  gate.note = ''
   gate.expiresAt = ''
+  gate.keyFiles = []
+}
+
+async function loadKeyFiles(code) {
+  try {
+    const resp = await fetch('/api/guest/key-files', {
+      headers: { 'X-Guest-Key': code },
+    })
+    const env = await resp.json()
+    if (resp.ok && env?.success) {
+      gate.note = env.data.note || ''
+      gate.expiresAt = env.data.expires_at
+      gate.keyFiles = env.data.items || []
+    }
+  } catch {
+    // 兼容旧版后端
+  }
 }
 
 function onCodeInput(e) {
@@ -54,23 +74,25 @@ async function enter() {
   gate.error = ''
   try {
     const data = await api.post('/api/guest/verify', { code })
-    sessionStorage.setItem(KEY_STORE, JSON.stringify({ code, expires_at: data.expires_at }))
+    sessionStorage.setItem(KEY_STORE, JSON.stringify({ code, expires_at: data.expires_at, note: data.note || '' }))
     gate.entered = true
     gate.code = code
+    gate.note = data.note || ''
     gate.expiresAt = data.expires_at
     gate.input = ''
+    await loadKeyFiles(code)
   } catch (e) {
-    // 403「密钥无效或已过期」/ 429 带剩余时间, 信封 message 原样展示
     gate.error = e.message
   } finally {
     gate.busy = false
   }
 }
 
-const dragging = ref(false)
+const dragDepth = ref(0)
+const dragging = computed(() => dragDepth.value > 0)
 const fileInput = ref(null)
-const uploads = reactive([]) // 进行中
-const done = reactive([]) // 成功卡片 (链接 + 倒计时)
+const uploads = reactive([])
+const done = reactive([])
 
 let seq = 0
 
@@ -84,7 +106,7 @@ function onPick(e) {
 }
 
 function onDrop(e) {
-  dragging.value = false
+  dragDepth.value = 0
   start(Array.from(e.dataTransfer?.files || []))
 }
 
@@ -107,6 +129,7 @@ async function start(files) {
     try {
       const up = xhrUpload('/api/guest/upload', file, {
         headers: { 'X-Guest-Key': gate.code },
+        skipAuthRedirect: true,
         onProgress: (loaded, total) => {
           task.progress = total ? (loaded / total) * 100 : 0
         },
@@ -116,17 +139,20 @@ async function start(files) {
       done.unshift(data)
       const i = uploads.findIndex((t) => t.id === task.id)
       if (i >= 0) uploads.splice(i, 1)
-      // 登录态下管理列表同步刷新 (别让用户切过去看到旧列表)
-      if (auth.user) loadList(1)
+      await loadKeyFiles(gate.code)
+      if (auth.user) {
+        loadList(1)
+        loadKeys()
+      }
     } catch (e) {
-      // 403 = 密钥中途过期/被吊销: 清掉存密钥, 退回输入页
       if (e.status === 403) {
         task.error = '密钥已失效'
         clearKey()
         gate.error = e.message
         toast('密钥已失效, 请重新输入', 'error')
+        break
       } else {
-        task.error = e.message // 429/413 等后端 message 原样透出
+        task.error = e.message
       }
     }
   }
@@ -142,8 +168,30 @@ function dismiss(task) {
   if (i >= 0) uploads.splice(i, 1)
 }
 
-// ---------- 管理 (登录后) ----------
-const manage = reactive({ open: false, items: [], total: 0, page: 1, loading: false, clearConfirm: false })
+// ---------- 管理（登录后默认直接进入，不再挡在密钥门外） ----------
+const manage = reactive({
+  open: false,
+  tab: 'files', // 'files' | 'keys'
+  items: [],
+  total: 0,
+  page: 1,
+  loading: false,
+  clearConfirm: false,
+  // 管理员直传弹窗
+  uploadOpen: false,
+  uploadFiles: [],
+  uploadMode: 'none', // 'none' | 'existing' | 'new'
+  uploadKeyId: '',
+  uploadNewTtl: '1h',
+  uploadNewNote: '',
+  uploading: false,
+  uploadProgress: 0,
+  // 绑定/换绑密钥弹窗
+  bindTarget: null,
+  bindKeyId: '',
+  binding: false,
+})
+const adminFileInput = ref(null)
 
 async function loadList(p = 1) {
   manage.loading = true
@@ -171,9 +219,9 @@ async function doDelete(item) {
   try {
     await api.post('/api/guest/delete', { id: item.id })
     toast('已删除')
-    // 当前页删光了就回退一页, 免得停在空页上
     if (manage.items.length === 1 && manage.page > 1) loadList(manage.page - 1)
     else loadList(manage.page)
+    loadKeys()
   } catch (e) {
     toast(e.message, 'error')
   }
@@ -185,22 +233,30 @@ async function doClear() {
     toast(`已清空 ${r.cleared} 条`)
     manage.clearConfirm = false
     loadList(1)
+    loadKeys()
   } catch (e) {
     toast(e.message, 'error')
   }
 }
 
-// ---------- 密钥管理 (登录后) ----------
+// ---------- 密钥管理（支持取名 / 改名 / 吊销） ----------
 const keys = reactive({
   items: [],
   loading: false,
   ttl: '1h',
   note: '',
   busy: false,
-  created: null, // 刚签发的密钥 (大字展示 + 复制)
+  created: null,
   revokeTarget: null,
   revoking: false,
+  renameTarget: null,
+  renameValue: '',
+  renaming: false,
 })
+
+const activeKeys = computed(() =>
+  keys.items.filter((k) => !k.revoked_at && new Date(k.expires_at).getTime() > Date.now()),
+)
 
 async function loadKeys() {
   keys.loading = true
@@ -231,13 +287,36 @@ async function issueKey() {
   }
 }
 
-// active | expired | revoked
 function keyStatus(k) {
   if (k.revoked_at) return 'revoked'
   return new Date(k.expires_at).getTime() > Date.now() ? 'active' : 'expired'
 }
 
 const KEY_STATUS_TEXT = { active: '有效', expired: '已过期', revoked: '已吊销' }
+
+function openRenameKey(k) {
+  keys.renameTarget = k
+  keys.renameValue = k.note || ''
+}
+
+async function doRenameKey() {
+  if (!keys.renameTarget || keys.renaming) return
+  keys.renaming = true
+  try {
+    await api.post('/api/guest/keys/rename', {
+      id: keys.renameTarget.id,
+      note: keys.renameValue.trim(),
+    })
+    toast('密钥名称已更新')
+    keys.renameTarget = null
+    loadKeys()
+    loadList(manage.page)
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    keys.renaming = false
+  }
+}
 
 async function doRevoke() {
   keys.revoking = true
@@ -246,7 +325,7 @@ async function doRevoke() {
     toast('密钥已吊销')
     keys.revokeTarget = null
     loadKeys()
-    loadList(1) // 吊销连带删除该密钥全部文件
+    loadList(1)
   } catch (e) {
     toast(e.message, 'error')
   } finally {
@@ -254,22 +333,109 @@ async function doRevoke() {
   }
 }
 
+// 绑定/换绑文件密钥
+function openBindKey(item) {
+  manage.bindTarget = item
+  manage.bindKeyId = item.key_id || ''
+}
+
+async function doBindKey() {
+  if (!manage.bindTarget || manage.binding) return
+  manage.binding = true
+  try {
+    await api.post('/api/guest/bind-key', {
+      id: manage.bindTarget.id,
+      key_id: manage.bindKeyId || null,
+    })
+    toast(manage.bindKeyId ? '已绑定密钥（有效期同步该密钥）' : '已解绑为独立 24h 链接')
+    manage.bindTarget = null
+    loadList(manage.page)
+    loadKeys()
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    manage.binding = false
+  }
+}
+
+// 管理员直传
+function openAdminUpload() {
+  manage.uploadFiles = []
+  manage.uploadMode = 'none'
+  manage.uploadKeyId = activeKeys.value[0]?.id || ''
+  manage.uploadNewTtl = '1h'
+  manage.uploadNewNote = ''
+  manage.uploadProgress = 0
+  manage.uploadOpen = true
+}
+
+function onPickAdminFiles(e) {
+  manage.uploadFiles = Array.from(e.target.files || [])
+  e.target.value = ''
+}
+
+async function doAdminUpload() {
+  if (!manage.uploadFiles.length || manage.uploading) return
+  if (manage.uploadMode === 'existing' && !manage.uploadKeyId) {
+    toast('请选择有效密钥', 'error')
+    return
+  }
+  manage.uploading = true
+  manage.uploadProgress = 0
+  let createdKeyId = ''
+  try {
+    if (manage.uploadMode === 'new') {
+      const k = await api.post('/api/guest/keys', {
+        ttl: manage.uploadNewTtl,
+        note: manage.uploadNewNote.trim() || undefined,
+      })
+      createdKeyId = k.id
+      keys.created = k
+    }
+    const targetKeyId = manage.uploadMode === 'existing' ? manage.uploadKeyId : createdKeyId
+    for (let i = 0; i < manage.uploadFiles.length; i++) {
+      const f = manage.uploadFiles[i]
+      if (f.size > MAX_FILE) {
+        toast(`「${f.name}」超过 50MB，已跳过`, 'error')
+        continue
+      }
+      await xhrUpload('/api/guest/admin-upload', f, {
+        fields: targetKeyId ? { key_id: targetKeyId } : undefined,
+        onProgress: (loaded, total) => {
+          manage.uploadProgress = ((i + (total ? loaded / total : 0)) / manage.uploadFiles.length) * 100
+        },
+      }).promise
+    }
+    toast(`已上传 ${manage.uploadFiles.length} 个文件到访客空间`)
+    manage.uploadOpen = false
+    loadList(1)
+    loadKeys()
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    manage.uploading = false
+  }
+}
+
+let initializedOnce = false
+
 onMounted(async () => {
-  // 每次进 /guest 都重新拉 (别处分享到访客后, 回来必须看得到新文件);
-  // 等启动时的会话探测落定再决定拉不拉 (管理口要登录)
   if (!auth.ready) await initAuth()
+  initializedOnce = true
   if (auth.user) {
+    manage.open = true
     loadList(1)
     loadKeys()
   }
-  // 恢复本标签页验证过的密钥, 复核一次 (可能已被吊销/过期)
   const stored = loadStoredKey()
   if (stored && stored.code) {
     try {
       const data = await api.post('/api/guest/verify', { code: stored.code })
       gate.entered = true
       gate.code = stored.code
+      gate.note = data.note || ''
       gate.expiresAt = data.expires_at
+      await loadKeyFiles(stored.code)
     } catch {
       clearKey()
     }
@@ -277,11 +443,12 @@ onMounted(async () => {
   gate.checking = false
 })
 
-// 登录/登出联动: 登出清掉管理数据残影, 登录 (含换账号) 重新拉
 watch(
   () => auth.user,
   (u) => {
+    if (!initializedOnce) return
     if (u) {
+      manage.open = true
       loadList(1)
       loadKeys()
     } else {
@@ -299,22 +466,30 @@ watch(
 <template>
   <div class="page guest">
     <div class="guest__head">
-      <h1 class="page-title">访客空间</h1>
-      <p class="muted guest__sub">持临时密钥上传文件, 拿到一条限时下载地址。不需要账号。</p>
-      <button v-if="auth.user" class="btn guest__manage-toggle" @click="toggleManage">
-        {{ manage.open ? '返回上传' : '管理列表' }}
-      </button>
+      <div class="guest__head-text">
+        <h1 class="page-title">访客空间</h1>
+        <p class="muted guest__sub">
+          <template v-if="manage.open && auth.user">管理访客文件与命名临时密钥；可随时为文件绑定或更换密钥。</template>
+          <template v-else>持临时密钥上传或取回绑定在该密钥下的限时文件，不需要账号。</template>
+        </p>
+      </div>
+      <div v-if="auth.user" class="guest__head-ops">
+        <button v-if="manage.open" class="btn btn--primary" @click="openAdminUpload"><Icon name="upload" /> 上传文件</button>
+        <button class="btn" @click="toggleManage">
+          {{ manage.open ? '访客门禁视角' : '返回管理台' }}
+        </button>
+      </div>
     </div>
 
+    <!-- 访客上传与取件视角 -->
     <template v-if="!manage.open">
-      <!-- 密钥门 -->
       <div v-if="gate.checking" class="gate card">
         <p class="muted">检查密钥…</p>
       </div>
       <div v-else-if="!gate.entered" class="gate card">
-        <Icon name="link" :size="30" class="gate__icon" />
+        <Icon name="key" :size="30" class="gate__icon" />
         <p class="gate__main">这扇门需要临时密钥</p>
-        <p class="gate__sub muted">向管理员要一枚 8 位短码, 在有效期内可以上传文件。</p>
+        <p class="gate__sub muted">向管理员要一枚 8 位短码，可上传文件并查看绑定在该密钥下的分享。</p>
         <form class="gate__form" @submit.prevent="enter">
           <input
             class="input gate__input"
@@ -334,9 +509,9 @@ watch(
       </div>
 
       <template v-else>
-        <!-- 密钥状态条 -->
         <div class="keystate card">
           <Icon name="check" :size="13" class="keystate__icon" />
+          <strong v-if="gate.note" class="keystate__name">{{ gate.note }}</strong>
           <span class="mono keystate__code">{{ groupGuestCode(gate.code) }}</span>
           <span class="muted keystate__at">有效期至 {{ fmtTime(gate.expiresAt) }}</span>
           <span class="keystate__remain">剩余 <Countdown :expires-at="gate.expiresAt" /></span>
@@ -345,12 +520,29 @@ watch(
           </button>
         </div>
 
+        <!-- 绑定在该密钥下的可取回文件 -->
+        <section v-if="gate.keyFiles.length" class="keyfiles card">
+          <div class="keyfiles__head mono">
+            <span>该密钥下共有 {{ gate.keyFiles.length }} 个文件</span>
+            <button class="btn btn--ghost btn--small" @click="loadKeyFiles(gate.code)"><Icon name="refresh" :size="12" /> 刷新</button>
+          </div>
+          <div v-for="f in gate.keyFiles" :key="f.id" class="keyfiles__row">
+            <span class="keyfiles__name" :title="f.orig_name">{{ f.orig_name }}</span>
+            <span class="mono muted">{{ fmtBytes(f.size) }}</span>
+            <span class="guest__cell-ops">
+              <button class="btn btn--ghost btn--small" title="复制链接" @click="copyText(absoluteUrl(f.url))"><Icon name="copy" :size="13" /></button>
+              <a class="btn btn--ghost btn--small" :href="f.url" :download="f.orig_name" title="下载"><Icon name="download" :size="13" /></a>
+            </span>
+          </div>
+        </section>
+
         <!-- 拖拽区 -->
         <div
           class="drop card"
           :class="{ 'drop--drag': dragging }"
-          @dragover.prevent="dragging = true"
-          @dragleave.prevent="dragging = false"
+          @dragenter.prevent="dragDepth++"
+          @dragover.prevent
+          @dragleave.prevent="dragDepth = Math.max(0, dragDepth - 1)"
           @drop.prevent="onDrop"
           @click="pick"
         >
@@ -361,7 +553,6 @@ watch(
         </div>
       </template>
 
-      <!-- 进行中 / 失败 -->
       <div v-if="uploads.length" class="guest__uploads card">
         <div v-for="t in uploads" :key="t.id" class="guest__urow">
           <span class="guest__uname" :title="t.name">{{ t.name }}</span>
@@ -377,36 +568,43 @@ watch(
         </div>
       </div>
 
-      <!-- 成功卡片 -->
       <div v-if="done.length" class="guest__done">
         <LinkCard v-for="d in done" :key="d.url" :url="d.url" :expires-at="d.expires_at" :name="d.orig_name" />
       </div>
     </template>
 
-    <!-- 管理列表 -->
+    <!-- 管理员台（登录后默认直达） -->
     <template v-else>
-      <!-- 密钥管理 -->
-      <section class="keys card">
+      <div class="guest__tabs">
+        <button class="guest__tab" :class="{ 'guest__tab--on': manage.tab === 'files' }" @click="manage.tab = 'files'">
+          访客文件 <span class="mono">({{ manage.total }})</span>
+        </button>
+        <button class="guest__tab" :class="{ 'guest__tab--on': manage.tab === 'keys' }" @click="manage.tab = 'keys'">
+          临时密钥 <span class="mono">({{ keys.items.length }})</span>
+        </button>
+      </div>
+
+      <!-- 临时密钥 Tab -->
+      <section v-if="manage.tab === 'keys'" class="keys card">
         <div class="keys__issue">
-          <h2 class="keys__title">密钥管理</h2>
+          <h2 class="keys__title">签发命名密钥</h2>
           <div class="keys__form">
+            <input v-model="keys.note" class="input keys__note" placeholder="密钥名称（例如：给设计部传图）" maxlength="50" @keyup.enter="issueKey" />
             <select v-model="keys.ttl" class="input keys__ttl">
               <option value="30m">30 分钟</option>
               <option value="1h">1 小时</option>
               <option value="24h">24 小时</option>
             </select>
-            <input v-model="keys.note" class="input keys__note" placeholder="备注 (可空, 给谁用)" maxlength="50" @keyup.enter="issueKey" />
             <button class="btn btn--primary" :disabled="keys.busy" @click="issueKey">
               <Icon name="plus" /> 签发密钥
             </button>
           </div>
         </div>
 
-        <!-- 刚签发的密钥: 大字分组展示 + 一键复制 -->
         <div v-if="keys.created" class="keys__created">
           <span class="keys__bigcode">{{ groupGuestCode(keys.created.code) }}</span>
           <span class="keys__created-meta">
-            <span v-if="keys.created.note" class="keys__created-note">{{ keys.created.note }}</span>
+            <strong v-if="keys.created.note" class="keys__created-note">{{ keys.created.note }}</strong>
             <span class="muted">有效期至 {{ fmtTime(keys.created.expires_at) }} · 剩余 <Countdown :expires-at="keys.created.expires_at" /></span>
           </span>
           <span class="keys__created-ops">
@@ -418,9 +616,8 @@ watch(
         </div>
 
         <div class="keys__thead mono">
-          <span>密钥</span>
-          <span>备注</span>
-          <span>签发时间</span>
+          <span>名称</span>
+          <span>短码</span>
           <span>剩余</span>
           <span>文件数</span>
           <span>状态</span>
@@ -433,14 +630,14 @@ watch(
           class="keys__row"
           :class="{ 'keys__row--dead': keyStatus(k) !== 'active' }"
         >
+          <span class="keys__note-cell" :title="k.note">{{ k.note || '未命名密钥' }}</span>
           <span class="mono keys__code">{{ groupGuestCode(k.code) }}</span>
-          <span class="keys__note-cell" :title="k.note">{{ k.note || '—' }}</span>
-          <span class="mono muted">{{ fmtTime(k.created_at) }}</span>
           <Countdown v-if="keyStatus(k) === 'active'" :expires-at="k.expires_at" />
           <span v-else class="mono muted">—</span>
           <span class="mono muted">{{ k.file_count }}</span>
           <span class="keys__status" :class="`keys__status--${keyStatus(k)}`">{{ KEY_STATUS_TEXT[keyStatus(k)] }}</span>
           <span class="guest__cell-ops">
+            <button class="btn btn--ghost btn--small" title="改名" @click="openRenameKey(k)"><Icon name="pencil" :size="13" /></button>
             <button class="btn btn--ghost btn--small" title="复制密钥" @click="copyText(groupGuestCode(k.code))"><Icon name="copy" :size="13" /></button>
             <button
               v-if="keyStatus(k) === 'active'"
@@ -454,46 +651,115 @@ watch(
         </div>
       </section>
 
-      <div class="guest__adminbar">
-        <span class="mono muted">共 {{ manage.total }} 条</span>
-        <span class="guest__adminbar-right">
-          <button class="btn btn--small" @click="loadList(manage.page)"><Icon name="refresh" :size="13" /> 刷新</button>
-          <button class="btn btn--small btn--danger" :disabled="!manage.total" @click="manage.clearConfirm = true">
-            <Icon name="trash" :size="13" /> 一键清空
-          </button>
-        </span>
-      </div>
-      <div class="guest__table card">
-        <div class="guest__thead mono">
-          <span>文件</span>
-          <span>大小</span>
-          <span>来源 IP</span>
-          <span>密钥</span>
-          <span>剩余</span>
-          <span>过期时间</span>
-          <span>操作</span>
-        </div>
-        <p v-if="!manage.items.length" class="guest__empty muted">{{ manage.loading ? '加载中…' : '访客空间是空的' }}</p>
-        <div v-for="it in manage.items" :key="it.id" class="guest__row">
-          <span class="guest__cell-name" :title="it.orig_name">{{ it.orig_name }}</span>
-          <span class="mono muted">{{ fmtBytes(it.size) }}</span>
-          <span class="mono muted">{{ it.source_ip }}</span>
-          <span class="mono" :class="{ muted: !it.key_code }">{{ it.key_code ? groupGuestCode(it.key_code) : '管理员' }}</span>
-          <Countdown :expires-at="it.expires_at" />
-          <span class="mono muted">{{ fmtTime(it.expires_at) }}</span>
-          <span class="guest__cell-ops">
-            <button class="btn btn--ghost btn--small" title="复制链接" @click="copyText(absoluteUrl(it.url))"><Icon name="copy" :size="13" /></button>
-            <a class="btn btn--ghost btn--small" :href="it.url" title="下载" download><Icon name="download" :size="13" /></a>
-            <button class="btn btn--ghost btn--small btn--danger" title="删除" @click="doDelete(it)"><Icon name="trash" :size="13" /></button>
+      <!-- 访客文件 Tab -->
+      <template v-else>
+        <div class="guest__adminbar">
+          <span class="mono muted">共 {{ manage.total }} 条</span>
+          <span class="guest__adminbar-right">
+            <button class="btn btn--small" @click="loadList(manage.page); loadKeys()"><Icon name="refresh" :size="13" /> 刷新</button>
+            <button class="btn btn--small btn--danger" :disabled="!manage.total" @click="manage.clearConfirm = true">
+              <Icon name="trash" :size="13" /> 一键清空
+            </button>
           </span>
         </div>
-      </div>
-      <div class="guest__pager">
-        <button class="btn btn--small" :disabled="manage.page <= 1" @click="loadList(manage.page - 1)">上一页</button>
-        <span class="mono muted">{{ manage.page }} / {{ Math.max(1, Math.ceil(manage.total / 20)) }}</span>
-        <button class="btn btn--small" :disabled="manage.page * 20 >= manage.total" @click="loadList(manage.page + 1)">下一页</button>
-      </div>
+        <div class="guest__table card">
+          <div class="guest__thead mono">
+            <span>文件</span>
+            <span>大小</span>
+            <span>绑定密钥</span>
+            <span>剩余</span>
+            <span>操作</span>
+          </div>
+          <p v-if="!manage.items.length" class="guest__empty muted">{{ manage.loading ? '加载中…' : '访客空间是空的 — 点击右上角「上传文件」或从私有存储分享过来' }}</p>
+          <div v-for="it in manage.items" :key="it.id" class="guest__row">
+            <div class="guest__cell-main">
+              <span class="guest__cell-name" :title="it.orig_name">{{ it.orig_name }}</span>
+              <span class="mono muted guest__cell-sub">{{ it.source_ip }} · 过期 {{ fmtTime(it.expires_at) }}</span>
+            </div>
+            <span class="mono muted">{{ fmtBytes(it.size) }}</span>
+            <button class="guest__keybadge mono" title="点击绑定或更换密钥" @click="openBindKey(it)">
+              <Icon name="key" :size="12" />
+              <span v-if="it.key_code">{{ it.key_note ? `${it.key_note} · ` : '' }}{{ groupGuestCode(it.key_code) }}</span>
+              <span v-else class="muted">仅免密直链 · 绑定密钥</span>
+            </button>
+            <Countdown :expires-at="it.expires_at" />
+            <span class="guest__cell-ops">
+              <button class="btn btn--ghost btn--small" title="绑定/换绑密钥" @click="openBindKey(it)"><Icon name="key" :size="13" /></button>
+              <button class="btn btn--ghost btn--small" title="复制链接" @click="copyText(absoluteUrl(it.url))"><Icon name="copy" :size="13" /></button>
+              <a class="btn btn--ghost btn--small" :href="it.url" :download="it.orig_name" title="下载"><Icon name="download" :size="13" /></a>
+              <button class="btn btn--ghost btn--small btn--danger" title="删除" @click="doDelete(it)"><Icon name="trash" :size="13" /></button>
+            </span>
+          </div>
+        </div>
+        <div v-if="manage.total > 20" class="guest__pager">
+          <button class="btn btn--small" :disabled="manage.page <= 1" @click="loadList(manage.page - 1)">上一页</button>
+          <span class="mono muted">{{ manage.page }} / {{ Math.max(1, Math.ceil(manage.total / 20)) }}</span>
+          <button class="btn btn--small" :disabled="manage.page * 20 >= manage.total" @click="loadList(manage.page + 1)">下一页</button>
+        </div>
+      </template>
     </template>
+
+    <!-- 管理员直传弹窗 -->
+    <Modal v-if="manage.uploadOpen" title="上传到访客空间" @close="manage.uploadOpen = false">
+      <div class="gmodal">
+        <button class="btn" @click="adminFileInput?.click()"><Icon name="upload" /> 选择文件（≤ 50MB）</button>
+        <input ref="adminFileInput" type="file" multiple hidden @change="onPickAdminFiles" />
+        <p v-if="manage.uploadFiles.length" class="muted gmodal__hint">
+          已选 {{ manage.uploadFiles.length }} 个：{{ manage.uploadFiles.slice(0, 3).map((f) => f.name).join('、') }}{{ manage.uploadFiles.length > 3 ? '…' : '' }}
+        </p>
+        <div class="gmodal__modes">
+          <label><input v-model="manage.uploadMode" type="radio" value="none" /> 仅免密直链 (24h)</label>
+          <label><input v-model="manage.uploadMode" type="radio" value="existing" :disabled="!activeKeys.length" /> 绑定已有密钥</label>
+          <label><input v-model="manage.uploadMode" type="radio" value="new" /> 新建命名密钥</label>
+        </div>
+        <select v-if="manage.uploadMode === 'existing'" v-model="manage.uploadKeyId" class="input">
+          <option v-for="k in activeKeys" :key="k.id" :value="k.id">
+            {{ k.note ? `${k.note} · ` : '' }}{{ groupGuestCode(k.code) }}
+          </option>
+        </select>
+        <div v-else-if="manage.uploadMode === 'new'" class="gmodal__new">
+          <input v-model="manage.uploadNewNote" class="input" placeholder="密钥名称" maxlength="50" />
+          <select v-model="manage.uploadNewTtl" class="input">
+            <option value="30m">30 分钟</option>
+            <option value="1h">1 小时</option>
+            <option value="24h">24 小时</option>
+          </select>
+        </div>
+        <span v-if="manage.uploading" class="rail"><span class="rail__fill" :style="{ '--p': manage.uploadProgress / 100 }" /></span>
+      </div>
+      <template #footer>
+        <button class="btn" @click="manage.uploadOpen = false">取消</button>
+        <button class="btn btn--primary" :disabled="!manage.uploadFiles.length || manage.uploading" @click="doAdminUpload">
+          {{ manage.uploading ? '上传中…' : '开始上传' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- 绑定/换绑密钥 -->
+    <Modal v-if="manage.bindTarget" title="绑定临时密钥" @close="manage.bindTarget = null">
+      <div class="gmodal">
+        <p class="muted gmodal__hint">为「<strong>{{ manage.bindTarget.orig_name }}</strong>」选择要绑定的有效密钥（文件有效期将同步该密钥）：</p>
+        <select v-model="manage.bindKeyId" class="input">
+          <option value="">仅免密直链 (24h，不绑密钥)</option>
+          <option v-for="k in activeKeys" :key="k.id" :value="k.id">
+            {{ k.note ? `${k.note} · ` : '' }}{{ groupGuestCode(k.code) }}
+          </option>
+        </select>
+      </div>
+      <template #footer>
+        <button class="btn" @click="manage.bindTarget = null">取消</button>
+        <button class="btn btn--primary" :disabled="manage.binding" @click="doBindKey">保存</button>
+      </template>
+    </Modal>
+
+    <!-- 重命名密钥 -->
+    <Modal v-if="keys.renameTarget" title="修改密钥名称" @close="keys.renameTarget = null">
+      <input v-model="keys.renameValue" class="input" placeholder="输入密钥名称" maxlength="50" autofocus @keyup.enter="doRenameKey" />
+      <template #footer>
+        <button class="btn" @click="keys.renameTarget = null">取消</button>
+        <button class="btn btn--primary" :disabled="keys.renaming" @click="doRenameKey">保存</button>
+      </template>
+    </Modal>
 
     <Modal v-if="manage.clearConfirm" title="一键清空" @close="manage.clearConfirm = false">
       <p class="guest__confirm">清空访客空间的全部 {{ manage.total }} 条文件? 链接会立刻失效。</p>
@@ -506,7 +772,7 @@ watch(
     <Modal v-if="keys.revokeTarget" title="吊销密钥" @close="keys.revokeTarget = null">
       <p class="guest__confirm">
         吊销密钥 <strong class="mono">{{ keys.revokeTarget ? groupGuestCode(keys.revokeTarget.code) : '' }}</strong>?
-        它会立刻不能上传, 并且<strong class="guest__danger">连带删除该密钥上传的全部 {{ keys.revokeTarget?.file_count ?? 0 }} 个文件</strong>, 链接即刻失效。
+        它会立刻不能上传, 并且<strong class="guest__danger">连带删除该密钥绑定的全部 {{ keys.revokeTarget?.file_count ?? 0 }} 个文件</strong>, 链接即刻失效。
       </p>
       <template #footer>
         <button class="btn" @click="keys.revokeTarget = null">取消</button>
@@ -518,19 +784,85 @@ watch(
 
 <style scoped>
 .guest__head {
-  position: relative;
-  margin-bottom: 26px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 22px;
+}
+
+.guest__head-text {
+  min-width: 0;
+  flex: 1;
 }
 
 .guest__sub {
-  margin-top: 8px;
-  font-size: 14px;
+  margin-top: 6px;
+  font-size: 13.5px;
 }
 
-.guest__manage-toggle {
-  position: absolute;
-  top: 0;
-  right: 0;
+.guest__head-ops {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.guest__tabs {
+  display: inline-flex;
+  border: 1px solid var(--soft);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--paper-raised);
+  margin-bottom: 16px;
+}
+
+.guest__tab {
+  padding: 8px 16px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.guest__tab--on {
+  background: var(--ink);
+  color: var(--paper);
+  font-weight: 700;
+}
+
+.keyfiles {
+  margin-bottom: 14px;
+}
+
+.keyfiles__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--softer);
+  color: var(--muted);
+}
+
+.keyfiles__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--softer);
+  font-size: 13.5px;
+}
+
+.keyfiles__row:last-child {
+  border-bottom: 0;
+}
+
+.keyfiles__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .drop {
@@ -538,7 +870,7 @@ watch(
   flex-direction: column;
   align-items: center;
   gap: 12px;
-  padding: 64px 20px;
+  padding: 56px 20px;
   border-style: dashed;
   border-width: 1.5px;
   cursor: pointer;
@@ -554,13 +886,6 @@ watch(
 
 .drop__icon {
   color: var(--muted);
-  transition: color .25s var(--ease-out), transform .3s var(--ease-out);
-}
-
-.drop:hover .drop__icon,
-.drop--drag .drop__icon {
-  color: var(--red);
-  transform: translateY(-3px);
 }
 
 .drop__main {
@@ -623,7 +948,7 @@ watch(
 
 .guest__thead {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 90px 110px 100px 80px 140px max-content;
+  grid-template-columns: minmax(0, 1fr) 82px minmax(140px, 200px) 80px max-content;
   gap: 12px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--ink);
@@ -634,10 +959,10 @@ watch(
 
 .guest__row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 90px 110px 100px 80px 140px max-content;
+  grid-template-columns: minmax(0, 1fr) 82px minmax(140px, 200px) 80px max-content;
   gap: 12px;
   align-items: center;
-  padding: 8px 16px;
+  padding: 9px 16px;
   border-bottom: 1px solid var(--softer);
   font-size: 13.5px;
 }
@@ -646,10 +971,45 @@ watch(
   border-bottom: 0;
 }
 
+.guest__cell-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .guest__cell-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 600;
+}
+
+.guest__cell-sub {
+  font-size: 10.5px;
+}
+
+.guest__keybadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--soft);
+  border-radius: 999px;
+  background: var(--paper);
+  cursor: pointer;
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.guest__keybadge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.guest__keybadge:hover {
+  border-color: var(--ink);
 }
 
 .guest__cell-ops {
@@ -680,13 +1040,12 @@ watch(
   color: var(--red);
 }
 
-/* ---------- 密钥门 ---------- */
 .gate {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 12px;
-  padding: 56px 20px;
+  padding: 52px 20px;
   text-align: center;
 }
 
@@ -723,14 +1082,14 @@ watch(
   color: var(--red);
 }
 
-/* ---------- 密钥状态条 ---------- */
 .keystate {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
   margin-bottom: 14px;
-  border-left: 2px solid var(--ink);
+  border-left: 3px solid var(--ink);
   font-size: 13px;
 }
 
@@ -756,19 +1115,10 @@ watch(
   margin-left: auto;
 }
 
-.keystate__exit {
-  flex: none;
-}
-
-/* ---------- 密钥管理 ---------- */
-.keys {
-  margin-bottom: 18px;
-}
-
 .keys__issue {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   flex-wrap: wrap;
   padding: 14px 16px;
   border-bottom: 1px solid var(--ink);
@@ -793,7 +1143,9 @@ watch(
 }
 
 .keys__note {
-  width: 200px;
+  flex: 1;
+  min-width: 180px;
+  max-width: 280px;
 }
 
 .keys__created {
@@ -803,12 +1155,12 @@ watch(
   flex-wrap: wrap;
   padding: 14px 16px;
   border-bottom: 1px solid var(--softer);
-  border-left: 2px solid var(--red);
+  border-left: 3px solid var(--red);
   background: rgba(228, 60, 74, .04);
 }
 
 .keys__bigcode {
-  font: 700 1.5rem var(--font-mono);
+  font: 700 1.45rem var(--font-mono);
   letter-spacing: .14em;
 }
 
@@ -821,10 +1173,6 @@ watch(
   min-width: 180px;
 }
 
-.keys__created-note {
-  color: var(--ink);
-}
-
 .keys__created-ops {
   display: flex;
   gap: 8px;
@@ -833,7 +1181,7 @@ watch(
 
 .keys__thead {
   display: grid;
-  grid-template-columns: 120px minmax(0, 1fr) 130px 90px 60px 70px max-content;
+  grid-template-columns: minmax(0, 1fr) 118px 90px 64px 70px max-content;
   gap: 12px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--ink);
@@ -844,10 +1192,10 @@ watch(
 
 .keys__row {
   display: grid;
-  grid-template-columns: 120px minmax(0, 1fr) 130px 90px 60px 70px max-content;
+  grid-template-columns: minmax(0, 1fr) 118px 90px 64px 70px max-content;
   gap: 12px;
   align-items: center;
-  padding: 8px 16px;
+  padding: 9px 16px;
   border-bottom: 1px solid var(--softer);
   font-size: 13.5px;
 }
@@ -857,70 +1205,78 @@ watch(
 }
 
 .keys__row--dead {
-  opacity: .45;
-}
-
-.keys__code {
-  letter-spacing: .08em;
+  opacity: .5;
 }
 
 .keys__note-cell {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--muted);
+  font-weight: 600;
+}
+
+.keys__code {
+  letter-spacing: .08em;
 }
 
 .keys__status {
   font-size: 12px;
 }
 
-.keys__status--active {
-  color: var(--ink);
-}
-
-.keys__status--expired,
 .keys__status--revoked {
+  text-decoration: line-through;
   color: var(--muted);
 }
 
-.keys__status--revoked {
-  text-decoration: line-through;
+.gmodal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gmodal__hint {
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.gmodal__modes {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.gmodal__modes input {
+  accent-color: var(--red);
+}
+
+.gmodal__new {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 @media (max-width: 720px) {
-  .guest__thead {
-    display: none;
-  }
-
-  .guest__row {
-    grid-template-columns: 1fr auto;
-  }
-
-  .guest__row .mono {
-    display: none;
-  }
-
+  .guest__thead,
   .keys__thead {
     display: none;
   }
 
+  .guest__row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 10px;
+    padding: 10px 12px;
+  }
+
+  .guest__cell-ops {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+
   .keys__row {
-    grid-template-columns: 1fr auto auto;
-  }
-
-  .keys__note-cell,
-  .keys__row > .mono.muted {
-    display: none;
-  }
-
-  .keys__form {
-    justify-content: stretch;
-  }
-
-  .keys__note {
-    width: auto;
-    flex: 1;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 10px;
+    padding: 10px 12px;
   }
 }
 </style>

@@ -49,8 +49,10 @@ pub struct ListQuery {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct PathReq {
+pub struct MkdirReq {
     path: String,
+    /// false (默认): 目录或同名文件已存在报 409; true: 幂等递归建目录 (供文件夹批量上传用)。
+    exist_ok: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,14 +113,20 @@ pub async fn list(
     Ok(Json(Envelope::ok(entries)))
 }
 
-/// `POST /api/fs/mkdir` `{ path }` — 按层层创建。
+/// `POST /api/fs/mkdir` `{ path, exist_ok? }` — 默认严格建目录 (已存在报 409),
+/// 传 `exist_ok: true` 时幂等按层创建。
 pub async fn mkdir(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<PathReq>,
+    Json(req): Json<MkdirReq>,
 ) -> Result<Json<Envelope<()>>, ApiError> {
     let path = LogicalPath::parse(&req.path)?;
-    user_root(&state, user.0.id)?.create_dir_all(&path)?;
+    let root = user_root(&state, user.0.id)?;
+    if req.exist_ok.unwrap_or(false) {
+        root.create_dir_all(&path)?;
+    } else {
+        root.create_dir_strict(&path)?;
+    }
     Ok(Json(Envelope::ok(())))
 }
 
@@ -155,10 +163,12 @@ pub async fn delete(
     let path = LogicalPath::parse(&req.path)?;
     let recursive = req.recursive.unwrap_or(false);
     let uid = user.0.id;
-    // 先取出受影响的指向 (删盘前取, 免得对不上账)。
-    let refs = state.blobs.list_private_refs_under(uid, &path).await?;
     user_root(&state, uid)?.remove_entry(&path, recursive)?;
-    state.blobs.delete_private_refs_under(uid, &path).await?;
+    // 原子删除并返回真实被删行的 (sha256, size), 消除删前快照竞态。
+    let refs = state
+        .blobs
+        .delete_private_refs_under_returning(uid, &path)
+        .await?;
     let total: u64 = refs.iter().map(|r| r.size).sum();
     if total > 0
         && let Err(e) = state.store.usage_sub(uid, Space::Private, total).await
@@ -239,14 +249,15 @@ pub async fn instant(
     Json(req): Json<InstantReq>,
 ) -> Result<Json<Envelope<UploadResp>>, ApiError> {
     let uid = user.0.id;
-    if !is_sha256_hex(&req.sha256) {
+    let sha = req.sha256.to_ascii_lowercase();
+    if !is_sha256_hex(&sha) {
         return Err(ApiError::bad_request("sha256 不合法"));
     }
     let dir = LogicalPath::parse(&req.path)?;
     let logical = join_logical(&dir, &req.name)?;
 
-    let actual = state.blobs.blob_size(&req.sha256).await?;
-    let owned = state.blobs.user_has_private_ref(uid, &req.sha256).await?;
+    let actual = state.blobs.blob_size(&sha).await?;
+    let owned = state.blobs.user_has_private_ref(uid, &sha).await?;
     let (Some(actual), true) = (actual, owned) else {
         return Err(ApiError::not_found("内容不存在或不可秒传"));
     };
@@ -254,6 +265,7 @@ pub async fn instant(
         return Err(ApiError::bad_request("声明大小与内容不符"));
     }
 
+    let root = user_root(&state, uid)?;
     let limit = state.config.quota.private_limit;
     state.store.check_quota(uid, Space::Private, actual, limit).await?;
     // 秒传不写新字节但仍走引用配额 (文档第 6 章)。
@@ -262,12 +274,11 @@ pub async fn instant(
         .usage_add(uid, Space::Private, actual, limit)
         .await?;
 
-    let root = user_root(&state, uid)?;
-    if let Err(e) = root.link_file(&logical, &state.blobs.blob_file_path(&req.sha256)) {
+    if let Err(e) = root.link_file(&logical, &state.blobs.blob_file_path(&sha)) {
         rollback_usage(&state, uid, actual).await;
         return Err(e.into());
     }
-    if let Err(e) = state.blobs.add_private_ref(uid, &logical, &req.sha256).await {
+    if let Err(e) = state.blobs.add_private_ref(uid, &logical, &sha).await {
         let _ = root.remove_entry(&logical, false);
         rollback_usage(&state, uid, actual).await;
         return Err(e.into());
@@ -275,7 +286,7 @@ pub async fn instant(
     Ok(Json(Envelope::ok(UploadResp {
         path: logical.to_string(),
         size: actual,
-        sha256: req.sha256,
+        sha256: sha,
         deduped: true,
     })))
 }
@@ -299,6 +310,37 @@ pub async fn preview(
     Query(q): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
     serve_file(&state, user.0.id, q.path.as_deref(), true, is_direct(&q)).await
+}
+
+/// `GET /api/fs/thumb?path=` — 私有图片轻量缩略图 (400px webp, 按 sha256 缓存共享)。
+/// 供 Web/App 文件列表与卡片网格秒开缩略图, 避免直接下载数 MB 原图。
+pub async fn thumb(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    let path = parse_path(q.path.as_deref())?;
+    if path.is_root() {
+        return Err(ApiError::bad_request("缺少文件路径"));
+    }
+    let uid = user.0.id;
+    let Some((sha256, _)) = state.blobs.get_private_ref(uid, &path).await? else {
+        return Err(ApiError::not_found("文件不存在"));
+    };
+    if let Some(thumb_path) = state.blobs.ensure_private_thumb(&sha256).await {
+        let meta = std::fs::metadata(&thumb_path).map_err(internal_io)?;
+        let body = direct_body(&thumb_path, meta.len()).await?;
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/webp")
+            .header(header::CONTENT_LENGTH, meta.len())
+            .header(header::CACHE_CONTROL, "private, max-age=86400")
+            .header("X-Content-Type-Options", "nosniff")
+            .body(body)
+            .expect("响应构造失败"));
+    }
+    // 缩略图不可生成 (如 avif) 时回退预览原图
+    serve_file(&state, uid, q.path.as_deref(), true, true).await
 }
 
 fn is_direct(q: &FileQuery) -> bool {
@@ -404,7 +446,12 @@ async fn finish_upload(
         .blobs
         .check_disk_reserve(state.config.quota.reserve)?;
 
-    let outcome = state.blobs.ingest_blob(tmp, expected_sha).await?;
+    let root = user_root(state, uid)?;
+    let expected_lower = expected_sha.map(str::to_ascii_lowercase);
+    let outcome = state
+        .blobs
+        .ingest_blob(tmp, expected_lower.as_deref())
+        .await?;
 
     // 秒传省盘不省账 (文档第 6 章: 去重省磁盘, 账本按引用走)。
     if let Err(e) = state
@@ -415,7 +462,6 @@ async fn finish_upload(
         rollback_blob(state, &outcome.sha256).await;
         return Err(e.into());
     }
-    let root = user_root(state, uid)?;
     if let Err(e) = root.link_file(logical, &state.blobs.blob_file_path(&outcome.sha256)) {
         rollback_usage(state, uid, outcome.size).await;
         rollback_blob(state, &outcome.sha256).await;
@@ -470,6 +516,9 @@ fn is_sha256_hex(s: &str) -> bool {
 
 /// 预览 Content-Type 安全映射 (文档第 5 章): 只有图片、视频与 pdf 给真类型。
 fn preview_content_type(name: &str) -> &'static str {
+    if !name.contains('.') || name.rfind('.') == Some(0) {
+        return "text/plain; charset=utf-8";
+    }
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "jpg" | "jpeg" => "image/jpeg",

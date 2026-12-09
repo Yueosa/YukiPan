@@ -57,14 +57,32 @@ impl DataRoot {
         Ok(entries)
     }
 
-    /// 按层创建目录 (已存在的部分忽略)。
+    /// 按层创建目录 (已存在的部分忽略, 供批量文件夹上传幂等使用)。
     pub fn create_dir_all(&self, path: &LogicalPath) -> Result<(), ResolveError> {
         let abs = self.resolve_for_create(path)?;
         fs::create_dir_all(&abs).map_err(map_io)
     }
 
+    /// 严格新建目录: 禁止根目录, 目标已存在 (无论目录还是文件) 一律报 [`ResolveError::AlreadyExists`]。
+    pub fn create_dir_strict(&self, path: &LogicalPath) -> Result<(), ResolveError> {
+        if path.is_root() {
+            return Err(ResolveError::RootForbidden);
+        }
+        let abs = self.resolve_for_create(path)?;
+        if fs::symlink_metadata(&abs).is_ok() {
+            return Err(ResolveError::AlreadyExists);
+        }
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(map_io)?;
+        }
+        fs::create_dir(&abs).map_err(map_io)
+    }
+
     /// 移动/改名: `to` 含新名字, 中间目录不代建 (父目录必须已存在), 不覆盖已有目标。
     pub fn move_entry(&self, from: &LogicalPath, to: &LogicalPath) -> Result<(), ResolveError> {
+        if to == from || (!from.is_root() && to.as_str().starts_with(&format!("{from}/"))) {
+            return Err(ResolveError::AlreadyExists);
+        }
         let src = self.resolve_leaf(from)?;
         fs::symlink_metadata(&src).map_err(map_io)?;
         let dst = self.resolve_leaf(to)?;
@@ -128,11 +146,12 @@ impl DataRoot {
     }
 }
 
-/// IO 错误归类: 缺路径/中间分量非目录映射成语义变体, 其余透传。
+/// IO 错误归类: 缺路径/中间分量非目录/已存在映射成语义变体, 其余透传。
 fn map_io(e: std::io::Error) -> ResolveError {
     match e.kind() {
         ErrorKind::NotFound => ResolveError::NotFound,
         ErrorKind::NotADirectory => ResolveError::NotADirectory,
+        ErrorKind::AlreadyExists => ResolveError::AlreadyExists,
         _ => ResolveError::Io(e),
     }
 }
@@ -213,6 +232,22 @@ mod tests {
         assert!(f.root_path.join("a/b/c").is_dir());
         f.root.create_dir_all(&lp("a/b/c")).unwrap();
         f.root.create_dir_all(&LogicalPath::root()).unwrap();
+        // 严格建目录: 已存在目录或同名文件都报 AlreadyExists, 根目录报 RootForbidden
+        assert!(matches!(
+            f.root.create_dir_strict(&lp("a/b/c")),
+            Err(ResolveError::AlreadyExists)
+        ));
+        fs::write(f.root_path.join("file.txt"), "x").unwrap();
+        assert!(matches!(
+            f.root.create_dir_strict(&lp("file.txt")),
+            Err(ResolveError::AlreadyExists)
+        ));
+        assert!(matches!(
+            f.root.create_dir_strict(&LogicalPath::root()),
+            Err(ResolveError::RootForbidden)
+        ));
+        f.root.create_dir_strict(&lp("fresh")).unwrap();
+        assert!(f.root_path.join("fresh").is_dir());
     }
 
     #[test]

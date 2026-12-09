@@ -18,17 +18,25 @@ const MIME = {
 }
 
 function publicFromDataRoot() {
+  const pubRoot = path.resolve(DATA_ROOT, 'public')
   return (req, res, next) => {
     if (!req.url || !req.url.startsWith('/public/')) return next()
-    const rel = decodeURIComponent(req.url.split('?')[0].slice('/public/'.length))
-    const file = path.join(DATA_ROOT, 'public', rel)
-    // 防穿越: 必须落在数据根 public/ 内
-    if (!file.startsWith(path.join(DATA_ROOT, 'public') + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    let rel
+    try {
+      rel = decodeURIComponent(req.url.split('?')[0].slice('/public/'.length))
+    } catch {
+      res.statusCode = 400
+      res.end('Bad Request')
+      return
+    }
+    const file = path.resolve(pubRoot, rel)
+    if (!file.startsWith(pubRoot + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
       return next()
     }
     const ext = rel.split('.').pop().toLowerCase()
     res.setHeader('Content-Type', MIME[ext] || 'application/octet-stream')
     res.setHeader('Content-Length', fs.statSync(file).size)
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
     fs.createReadStream(file).pipe(res)
   }
 }

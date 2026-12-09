@@ -1,0 +1,165 @@
+package xin.yeastar.yukipan_mobile
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.Executors
+
+class MainActivity : FlutterActivity() {
+    companion object {
+        private const val SHARE_CHANNEL = "yukipan/share"
+    }
+
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var methodChannel: MethodChannel? = null
+    private var pendingShared: List<Map<String, String>>? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        ioExecutor.execute { cleanupStaleSharedCache() }
+        handleShareIntentAsync(intent, deliverImmediately = false)
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SHARE_CHANNEL).apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getInitialSharedFiles" -> {
+                        val items = pendingShared ?: emptyList()
+                        pendingShared = null
+                        result.success(items)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntentAsync(intent, deliverImmediately = true)
+    }
+
+    override fun onDestroy() {
+        ioExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    private fun handleShareIntentAsync(intent: Intent?, deliverImmediately: Boolean) {
+        val uris = collectUris(intent)
+        if (uris.isEmpty()) return
+        ioExecutor.execute {
+            val outDir = File(cacheDir, "yukipan_shared")
+            if (!outDir.exists()) outDir.mkdirs()
+            val copied = uris.mapNotNull { copyUriToCache(it, outDir) }
+            if (copied.isEmpty()) return@execute
+            mainHandler.post {
+                val ch = methodChannel
+                if (deliverImmediately && ch != null) {
+                    ch.invokeMethod("onSharedFiles", copied)
+                } else if (ch != null) {
+                    ch.invokeMethod("onSharedFiles", copied)
+                } else {
+                    pendingShared = copied
+                }
+            }
+        }
+    }
+
+    private fun collectUris(intent: Intent?): List<Uri> {
+        if (intent == null) return emptyList()
+        val uris = mutableListOf<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                getParcelableUri(intent, Intent.EXTRA_STREAM)?.let { uris.add(it) }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                uris.addAll(getParcelableUriList(intent, Intent.EXTRA_STREAM))
+            }
+        }
+        return uris
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableUri(intent: Intent, key: String): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(key, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(key)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableUriList(intent: Intent, key: String): List<Uri> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(key, Uri::class.java) ?: emptyList()
+        } else {
+            intent.getParcelableArrayListExtra<Uri>(key) ?: emptyList()
+        }
+    }
+
+    private fun copyUriToCache(uri: Uri, outDir: File): Map<String, String>? {
+        return try {
+            var displayName = resolveDisplayName(uri)?.trim().orEmpty()
+            if (displayName.isEmpty()) {
+                displayName = "shared_${System.currentTimeMillis()}"
+            }
+            // 无扩展名时根据 MIME 补全扩展名，避免图床/访客扩展名白名单拒收
+            if (!displayName.contains('.')) {
+                val mime = contentResolver.getType(uri)
+                val ext = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+                if (!ext.isNullOrEmpty()) {
+                    displayName = "$displayName.$ext"
+                }
+            }
+            val safeName = displayName.replace("/", "_").replace("\\", "_")
+            val destFile = File(outDir, "${UUID.randomUUID()}_$safeName")
+            contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(destFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: return null
+            mapOf(
+                "path" to destFile.absolutePath,
+                "name" to safeName,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        if (uri.scheme == "content") {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return cursor.getString(idx)
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    private fun cleanupStaleSharedCache() {
+        val dir = File(cacheDir, "yukipan_shared")
+        if (!dir.exists()) return
+        val cutoff = System.currentTimeMillis() - 3600_000L
+        dir.listFiles()?.forEach { f ->
+            if (f.lastModified() < cutoff) f.delete()
+        }
+    }
+}

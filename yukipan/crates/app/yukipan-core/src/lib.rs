@@ -63,12 +63,11 @@ pub async fn run() -> Result<(), CoreError> {
     Ok(())
 }
 
-/// TTL 清扫 (文档第 4、6 章): 启动先立即跑一遍 (停机期间过期的也能清掉),
-/// 之后每小时一次。单轮失败只记日志, 不中断后续轮次。
+/// TTL 清扫 (文档第 4、6 章): 启动先立即跑一遍, 之后每 60 秒扫一次 (保证 30m 密钥到点迅速失效)。
 fn spawn_guest_sweeper(state: AppState) {
-    info!("访客 TTL 清扫任务已启动 (每小时, 启动即扫一轮)");
+    info!("访客 TTL 清扫任务已启动 (每 60 秒, 启动即扫一轮)");
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         // interval 第一次 tick 立即触发, 正好当启动即扫用。
         loop {
             interval.tick().await;
@@ -84,7 +83,15 @@ fn spawn_guest_sweeper(state: AppState) {
 /// 数据根子目录布局兜底 (文档第 6 章)。生产由 ops/bootstrap-host.sh 建,
 /// 这里 create_dir_all 幂等补建, 让开发/手搓环境启动不踩缺目录的坑。
 fn ensure_data_root_layout(data_root: &Path) -> Result<(), CoreError> {
-    for sub in ["blobs", "private", "public/images", "public/guest", "public/thumbs", "tmp"] {
+    for sub in [
+        "blobs",
+        "private",
+        "public/images",
+        "public/guest",
+        "public/thumbs",
+        "thumbs_cache",
+        "tmp",
+    ] {
         std::fs::create_dir_all(data_root.join(sub))?;
     }
     Ok(())

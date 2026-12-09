@@ -19,7 +19,7 @@ use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::images::Page;
-use crate::util::{MaybeConnectInfo, client_ip, content_length, internal_io, stream_to_tmp, too_many};
+use crate::util::{MaybeConnectInfo, client_ip, content_length, internal_io, multipart_err, stream_to_tmp, too_many};
 use crate::wire::Envelope;
 use tracing::{error, warn};
 
@@ -38,13 +38,17 @@ pub struct GuestView {
     pub sha256: String,
     pub size: u64,
     pub source_ip: String,
-    /// 带上来的密钥短码 (管理员分享为 null)。
+    /// 绑定的密钥 ID (独立分享为 null)。
+    pub key_id: Option<Uuid>,
+    /// 带上来的密钥短码 (独立分享为 null)。
     pub key_code: Option<String>,
+    /// 密钥名称/备注 (独立分享或未取名为 null/空)。
+    pub key_note: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
-/// 上传/分享出参: 必须当场带 expires_at (文档第 4 章)。
+/// 上传/分享出参: 必须当场带 expires_at (文档第 4 章), 绑定密钥时一并返回密钥信息。
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct GuestUploadResp {
     pub url: String,
@@ -53,6 +57,9 @@ pub struct GuestUploadResp {
     pub size: u64,
     pub expires_at: DateTime<Utc>,
     pub deduped: bool,
+    pub key_id: Option<Uuid>,
+    pub key_code: Option<String>,
+    pub key_note: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,15 +97,53 @@ pub struct GuestKeyView {
     pub file_count: u64,
 }
 
-/// verify 出参。
+/// verify 出参: 附带密钥名称/备注。
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct VerifyResp {
     pub expires_at: DateTime<Utc>,
+    pub note: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenameKeyReq {
+    pub id: Uuid,
+    pub note: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BindKeyReq {
+    pub id: Uuid,
+    /// 传 null 表示解绑回独立 24h 访客链接。
+    pub key_id: Option<Uuid>,
+}
+
+/// 访客持密钥看到的文件条目 (不含来源 IP 等敏感管理字段)。
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct GuestKeyFileView {
+    pub id: Uuid,
+    pub url: String,
+    pub orig_name: String,
+    pub size: u64,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct GuestKeyFilesResp {
+    pub code: String,
+    pub note: String,
+    pub expires_at: DateTime<Utc>,
+    pub items: Vec<GuestKeyFileView>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ShareReq {
-    path: String,
+    pub path: String,
+    /// 可选: 绑定到已有有效密钥。
+    pub key_id: Option<Uuid>,
+    /// 可选: 现场新建命名密钥并绑定 ("30m" | "1h" | "24h")。
+    pub new_key_ttl: Option<String>,
+    pub new_key_note: Option<String>,
 }
 
 /// 清空出参。
@@ -115,7 +160,9 @@ fn guest_view(r: GuestRef) -> GuestView {
         sha256: r.sha256,
         size: r.size,
         source_ip: r.source_ip.to_string(),
+        key_id: r.key_id,
         key_code: r.key_code,
+        key_note: r.key_note,
         created_at: r.created_at,
         expires_at: r.expires_at,
     }
@@ -195,20 +242,37 @@ pub async fn revoke_key(
     Ok(Json(Envelope::ok(ClearResp { cleared })))
 }
 
-/// `POST /api/guest/verify` — 公开: 校验密钥, 有效回 expires_at。
-/// 按 IP 爆破计数 (与登录同一套阈值语义, 文档第 5 章)。
-pub async fn verify(
+/// `POST /api/guest/keys/rename` `{ id, note }` — 修改密钥名称/备注 (管理员)。
+pub async fn rename_key(
+    _user: AuthUser,
     State(state): State<AppState>,
-    headers: HeaderMap,
-    connect_info: MaybeConnectInfo,
-    Json(req): Json<VerifyReq>,
-) -> Result<Json<Envelope<VerifyResp>>, ApiError> {
-    let ip = client_ip(&headers, connect_info.0);
+    Json(req): Json<RenameKeyReq>,
+) -> Result<Json<Envelope<GuestKeyView>>, ApiError> {
+    let note = req.note.trim();
+    let key = state.blobs.rename_guest_key(req.id, note).await?;
+    let files = state.blobs.list_guest_refs_by_key(key.id).await?;
+    Ok(Json(Envelope::ok(GuestKeyView {
+        id: key.id,
+        code: key.code,
+        note: key.note,
+        created_at: key.created_at,
+        expires_at: key.expires_at,
+        revoked_at: key.revoked_at,
+        file_count: files.len() as u64,
+    })))
+}
+
+/// 共用密钥校验 + 按 IP 爆破限流 (verify / upload / key-files 共用，杜绝通过 upload 绕过爆破限流)。
+async fn verify_key_with_limit(
+    state: &AppState,
+    ip: std::net::IpAddr,
+    code: &str,
+) -> Result<yukipan_store::GuestKey, ApiError> {
     let fail_key = format!("guest:verify:fail:{ip}");
     if state.limiter.get(&fail_key).await >= state.config.auth.login_fail_max {
         return Err(too_many(&state.limiter, &fail_key, "尝试次数过多").await);
     }
-    let key = state.blobs.verify_guest_key(&req.code).await?;
+    let key = state.blobs.verify_guest_key(code).await?;
     let Some(key) = key else {
         state
             .limiter
@@ -220,13 +284,59 @@ pub async fn verify(
         return Err(ApiError::forbidden("密钥无效或已过期"));
     };
     state.limiter.clear(&fail_key).await;
+    Ok(key)
+}
+
+/// `POST /api/guest/verify` — 公开: 校验密钥, 有效回 expires_at 与密钥名称。
+pub async fn verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+    Json(req): Json<VerifyReq>,
+) -> Result<Json<Envelope<VerifyResp>>, ApiError> {
+    let ip = client_ip(&headers, connect_info.0);
+    let key = verify_key_with_limit(&state, ip, &req.code).await?;
     Ok(Json(Envelope::ok(VerifyResp {
         expires_at: key.expires_at,
+        note: key.note,
+    })))
+}
+
+/// `GET /api/guest/key-files` — 公开 (凭 `X-Guest-Key` 头): 列出绑定在该密钥下的全部有效文件。
+/// 让持密钥访客不仅能上传, 也能直接看到管理员绑定到该密钥的分享文件并下载。
+pub async fn key_files(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+) -> Result<Json<Envelope<GuestKeyFilesResp>>, ApiError> {
+    let ip = client_ip(&headers, connect_info.0);
+    let code = headers
+        .get("x-guest-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let key = verify_key_with_limit(&state, ip, code).await?;
+    let refs = state.blobs.list_guest_refs_by_key(key.id).await?;
+    let items = refs
+        .into_iter()
+        .map(|r| GuestKeyFileView {
+            id: r.id,
+            url: format!("{PUBLIC_URL_PREFIX}{}", r.public_name),
+            orig_name: r.orig_name,
+            size: r.size,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+        })
+        .collect();
+    Ok(Json(Envelope::ok(GuestKeyFilesResp {
+        code: key.code,
+        note: key.note,
+        expires_at: key.expires_at,
+        items,
     })))
 }
 
 /// `POST /api/guest/upload` — 密钥门 (文档第 4 章): 必须带有效 `X-Guest-Key` 头
-/// (先于限流与白名单, 不消耗限流桶); 文件寿命 = 密钥寿命。三道按 IP 限流是第二层。
+/// (先过防爆破限流); 文件寿命 = 密钥寿命。三道按 IP 限流是第二层。
 pub async fn upload(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -237,16 +347,12 @@ pub async fn upload(
     let guest_cfg = &state.config.guest;
     let max_file = state.config.quota.guest_max_file;
 
-    // 密钥门: 缺头/无效/过期/吊销统一 403, 不区分防探测。
+    // 密钥门 + 防爆破限流。
     let code = headers
         .get("x-guest-key")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let key = state
-        .blobs
-        .verify_guest_key(code)
-        .await?
-        .ok_or_else(|| ApiError::forbidden("密钥无效或已过期"))?;
+    let key = verify_key_with_limit(&state, ip, code).await?;
 
     // 第一道: 次数/小时。每次尝试都计数 (被拒的也算, 防试探)。
     let cnt_key = format!("guest:cnt:{ip}");
@@ -254,14 +360,17 @@ pub async fn upload(
     if n > guest_cfg.upload_per_hour {
         return Err(too_many(&state.limiter, &cnt_key, "上传太频繁").await);
     }
-    // 第二道前置粗检: 声明长度 + 已用量超字节桶就直接拒, 不收 body。
+    // 第二/三道前置粗检: 带 +1MB multipart 余量防恰好 50MB 合法文件误拒。
     if let Some(len) = content_length(&headers) {
         let hour_key = format!("guest:bytes:hour:{ip}");
-        let used = state.limiter.get(&hour_key).await;
-        if used.saturating_add(len) > guest_cfg.upload_bytes_per_hour {
+        if state.limiter.get(&hour_key).await.saturating_add(len) > guest_cfg.upload_bytes_per_hour + 1024 * 1024 {
             return Err(too_many(&state.limiter, &hour_key, "本小时上传流量已超上限").await);
         }
-        if len > max_file {
+        let day_key = format!("guest:bytes:day:{ip}");
+        if state.limiter.get(&day_key).await.saturating_add(len) > guest_cfg.upload_bytes_per_day + 1024 * 1024 {
+            return Err(too_many(&state.limiter, &day_key, "今日上传流量已超上限").await);
+        }
+        if len > max_file + 1024 * 1024 {
             return Err(ApiError::too_large("单文件超过大小上限"));
         }
     }
@@ -361,9 +470,208 @@ pub async fn clear(
     Ok(Json(Envelope::ok(ClearResp { cleared })))
 }
 
-/// `POST /api/guest/share` `{ path }` — 把私有路径指到访客空间 (要登录):
-/// 不复制字节, 新公开名 + 新指向 (带 TTL) + 按引用加 guest 配额。
-/// 登录用户主动分享, 不过按 IP 的匿名限流。
+/// 解析管理员绑定的密钥目标 (已有 key_id 或现场新建命名密钥)。
+async fn resolve_admin_key_binding(
+    state: &AppState,
+    key_id: Option<Uuid>,
+    new_key_ttl: Option<&str>,
+    new_key_note: Option<&str>,
+) -> Result<Option<yukipan_store::GuestKey>, ApiError> {
+    if let Some(id) = key_id {
+        let Some(k) = state.blobs.get_guest_key_by_id(id).await? else {
+            return Err(ApiError::not_found("目标密钥不存在"));
+        };
+        if k.revoked_at.is_some() || k.expires_at <= Utc::now() {
+            return Err(ApiError::conflict("目标密钥已失效或已吊销"));
+        }
+        return Ok(Some(k));
+    }
+    if let Some(ttl_raw) = new_key_ttl.map(str::trim).filter(|s| !s.is_empty()) {
+        let ttl = parse_key_ttl(ttl_raw)?;
+        let note = new_key_note.unwrap_or("").trim();
+        let k = state.blobs.create_guest_key(ttl, note).await?;
+        return Ok(Some(k));
+    }
+    Ok(None)
+}
+
+/// `POST /api/guest/bind-key` `{ id, key_id }` — 管理员给访客文件绑定/换绑/解绑临时密钥。
+pub async fn bind_key(
+    _user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<BindKeyReq>,
+) -> Result<Json<Envelope<GuestView>>, ApiError> {
+    let (key_id, expires_at) = match req.key_id {
+        Some(kid) => {
+            let Some(k) = state.blobs.get_guest_key_by_id(kid).await? else {
+                return Err(ApiError::not_found("目标密钥不存在"));
+            };
+            if k.revoked_at.is_some() || k.expires_at <= Utc::now() {
+                return Err(ApiError::conflict("目标密钥已失效或已吊销"));
+            }
+            (Some(k.id), k.expires_at)
+        }
+        None => (
+            None,
+            Utc::now() + chrono::Duration::hours(state.config.guest.ttl_hours as i64),
+        ),
+    };
+    let Some(updated) = state.blobs.bind_guest_ref_key(req.id, key_id, expires_at).await? else {
+        return Err(ApiError::not_found("访客文件不存在"));
+    };
+    Ok(Json(Envelope::ok(guest_view(updated))))
+}
+
+/// `POST /api/guest/admin-upload` — 管理员免密钥门直传文件到访客空间, 可选绑定已有/新建命名密钥。
+pub async fn admin_upload(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+    mut mp: Multipart,
+) -> Result<Json<Envelope<GuestUploadResp>>, ApiError> {
+    use tokio::io::AsyncWriteExt;
+
+    let uid = user.0.id;
+    let ip = client_ip(&headers, connect_info.0);
+    let max_file = state.config.quota.guest_max_file;
+
+    if let Some(len) = content_length(&headers)
+        && len > max_file + 1024 * 1024
+    {
+        return Err(ApiError::too_large("单文件超过大小上限"));
+    }
+
+    let tmp_dir = state.blobs.data_root().join("tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(internal_io)?;
+    let tmp = tmp_dir.join(Uuid::new_v4().to_string());
+
+    let mut filename: Option<String> = None;
+    let mut key_id: Option<Uuid> = None;
+    let mut new_key_ttl: Option<String> = None;
+    let mut new_key_note: Option<String> = None;
+
+    let parse_res: Result<(), ApiError> = async {
+        while let Some(mut field) = mp.next_field().await.map_err(multipart_err)? {
+            match field.name() {
+                Some("file") => {
+                    let fname = field
+                        .file_name()
+                        .map(str::to_owned)
+                        .ok_or_else(|| ApiError::bad_request("file 字段缺少文件名"))?;
+                    let mut file = tokio::fs::File::create(&tmp).await.map_err(internal_io)?;
+                    let mut written = 0u64;
+                    while let Some(chunk) = field.chunk().await.map_err(multipart_err)? {
+                        written += chunk.len() as u64;
+                        if written > max_file {
+                            return Err(ApiError::too_large("单文件超过大小上限"));
+                        }
+                        file.write_all(&chunk).await.map_err(internal_io)?;
+                    }
+                    file.flush().await.map_err(internal_io)?;
+                    filename = Some(fname);
+                }
+                Some("key_id") => {
+                    let t = field.text().await.map_err(multipart_err)?;
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        key_id = Some(
+                            Uuid::parse_str(trimmed)
+                                .map_err(|_| ApiError::bad_request("key_id 不合法"))?,
+                        );
+                    }
+                }
+                Some("new_key_ttl") => {
+                    let t = field.text().await.map_err(multipart_err)?;
+                    if !t.trim().is_empty() {
+                        new_key_ttl = Some(t.trim().to_string());
+                    }
+                }
+                Some("new_key_note") => {
+                    new_key_note = Some(field.text().await.map_err(multipart_err)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = parse_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let Some(filename) = filename else {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ApiError::bad_request("multipart 缺少 file 字段"));
+    };
+    let Some(ext) = guest_ext(&filename) else {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ApiError::bad_request(
+            "不支持的文件类型 (图片/pdf/zip/7z/txt/md)",
+        ));
+    };
+
+    let bound_key = match resolve_admin_key_binding(
+        &state,
+        key_id,
+        new_key_ttl.as_deref(),
+        new_key_note.as_deref(),
+    )
+    .await
+    {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+
+    let size = std::fs::metadata(&tmp).map_err(internal_io)?.len();
+    let limit = state.config.quota.guest_limit;
+    if let Err(e) = state.store.check_quota(uid, Space::Guest, size, limit).await {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = state.blobs.check_disk_reserve(state.config.quota.reserve) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    let outcome = state.blobs.ingest_blob(&tmp, None).await?;
+    let (bind_id, expires_at) = match &bound_key {
+        Some(k) => (Some(k.id), k.expires_at),
+        None => (
+            None,
+            Utc::now() + chrono::Duration::hours(state.config.guest.ttl_hours as i64),
+        ),
+    };
+    let r = hang_guest_ref(
+        &state,
+        &filename,
+        &ext,
+        &outcome.sha256,
+        outcome.size,
+        ip,
+        uid,
+        bind_id,
+        expires_at,
+    )
+    .await?;
+    Ok(Json(Envelope::ok(GuestUploadResp {
+        url: format!("{PUBLIC_URL_PREFIX}{}", r.public_name),
+        orig_name: r.orig_name,
+        sha256: r.sha256,
+        size: r.size,
+        expires_at: r.expires_at,
+        deduped: outcome.deduped,
+        key_id: bound_key.as_ref().map(|k| k.id),
+        key_code: bound_key.as_ref().map(|k| k.code.clone()),
+        key_note: bound_key.as_ref().map(|k| k.note.clone()),
+    })))
+}
+
+/// `POST /api/guest/share` `{ path, key_id?, new_key_ttl?, new_key_note? }` —
+/// 把私有路径指到访客空间 (要登录): 支持独立 24h 分享, 或绑定已有密钥 / 现场新建命名密钥。
 pub async fn share(
     user: AuthUser,
     State(state): State<AppState>,
@@ -385,9 +693,21 @@ pub async fn share(
     let Some((sha256, size)) = state.blobs.get_private_ref(uid, &path).await? else {
         return Err(ApiError::not_found("私有路径不存在或不是文件"));
     };
-    // 管理员分享豁免密钥 (文档第 4 章): key_id = NULL, 保留固定 24h TTL。
-    let expires_at = Utc::now() + chrono::Duration::hours(state.config.guest.ttl_hours as i64);
-    let r = hang_guest_ref(&state, name, &ext, &sha256, size, ip, uid, None, expires_at).await?;
+    let bound_key = resolve_admin_key_binding(
+        &state,
+        req.key_id,
+        req.new_key_ttl.as_deref(),
+        req.new_key_note.as_deref(),
+    )
+    .await?;
+    let (bind_id, expires_at) = match &bound_key {
+        Some(k) => (Some(k.id), k.expires_at),
+        None => (
+            None,
+            Utc::now() + chrono::Duration::hours(state.config.guest.ttl_hours as i64),
+        ),
+    };
+    let r = hang_guest_ref(&state, name, &ext, &sha256, size, ip, uid, bind_id, expires_at).await?;
     Ok(Json(Envelope::ok(GuestUploadResp {
         url: format!("{PUBLIC_URL_PREFIX}{}", r.public_name),
         orig_name: r.orig_name,
@@ -395,6 +715,9 @@ pub async fn share(
         size: r.size,
         expires_at: r.expires_at,
         deduped: false,
+        key_id: bound_key.as_ref().map(|k| k.id),
+        key_code: bound_key.as_ref().map(|k| k.code.clone()),
+        key_note: bound_key.as_ref().map(|k| k.note.clone()),
     })))
 }
 
@@ -432,6 +755,9 @@ async fn finish_guest_upload(
             size: r.size,
             expires_at: r.expires_at,
             deduped: outcome.deduped,
+            key_id: Some(key.id),
+            key_code: Some(key.code.clone()),
+            key_note: Some(key.note.clone()),
         }),
         Err(e) => {
             rollback_usage(state, uid, outcome.size).await;

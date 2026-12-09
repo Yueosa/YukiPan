@@ -1,0 +1,188 @@
+name: Release YukiPan Clients
+
+on:
+  push:
+    tags:
+      - '[0-9]*.*.*'
+      - 'v[0-9]*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. 0.1.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: |
+          rm -f pubspec.lock
+          flutter pub get
+
+      - name: Analyze & Test
+        run: |
+          flutter analyze lib test
+          flutter test
+
+      - name: Build Android Release APK
+        run: flutter build apk --release
+
+      - name: Stage APK artifact
+        run: |
+          mkdir -p ../release-artifacts
+          cp build/app/outputs/flutter-apk/app-release.apk "../release-artifacts/YukiPan-${{ steps.meta.outputs.tag }}-android.apk"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yukipan-android-release
+          path: release-artifacts/YukiPan-*-android.apk
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x64 Client
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux GTK build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: |
+          rm -f pubspec.lock
+          flutter pub get
+
+      - name: Build Linux Release Bundle
+        run: flutter build linux --release
+
+      - name: Package Linux tar.gz
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="../release-artifacts/YukiPan-${TAG}-linux-x64"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp -r build/linux/x64/release/bundle/* "$STAGE/"
+          cp assets/favicon.jpg "$STAGE/icon.jpg"
+          tar -C ../release-artifacts -czf "../release-artifacts/YukiPan-${TAG}-linux-x64.tar.gz" "YukiPan-${TAG}-linux-x64"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yukipan-linux-release
+          path: release-artifacts/YukiPan-*-linux-x64.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android, build-linux]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download built client artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum YukiPan-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          NOTES_FILE="docs/releases/${TAG}.md"
+          if [ ! -f "$NOTES_FILE" ]; then
+            NOTES_FILE="docs/releases/${TAG#v}.md"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ -f "$NOTES_FILE" ]; then
+              gh release edit "$TAG" --title "YukiPan ${TAG}" --notes-file "$NOTES_FILE"
+            fi
+            gh release upload "$TAG" dist/* --clobber
+          else
+            if [ -f "$NOTES_FILE" ]; then
+              gh release create "$TAG" dist/* --title "YukiPan ${TAG}" --notes-file "$NOTES_FILE"
+            else
+              gh release create "$TAG" dist/* --title "YukiPan ${TAG}" --generate-notes
+            fi
+          fi

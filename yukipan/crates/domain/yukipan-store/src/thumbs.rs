@@ -36,14 +36,52 @@ impl BlobStore {
         let source = source.to_path_buf();
         let target = self.thumb_path(public_name);
 
-        let result = spawn_blocking(move || make_thumb(&source, &target))
-            .await
-            .expect("缩略图线程 panic");
+        let result = match spawn_blocking(move || make_thumb(&source, &target, THUMB_MAX_EDGE)).await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("生成缩略图线程异常 ({public_name}): {e}");
+                return false;
+            }
+        };
         match result {
             Ok(()) => true,
             Err(e) => {
                 warn!("生成缩略图失败 ({public_name}): {e}");
                 false
+            }
+        }
+    }
+
+    /// 按 sha256 缓存的轻量私有缩略图路径 (`thumbs_cache/{aa}/{sha256}.webp`, 长边 400px)。
+    pub fn private_thumb_path(&self, sha256: &str) -> PathBuf {
+        self.data_root()
+            .join("thumbs_cache")
+            .join(&sha256[..2])
+            .join(format!("{sha256}.webp"))
+    }
+
+    /// 获取或懒生成按 sha256 共享缓存的私有图片缩略图 (400px webp)。
+    /// 供私有存储列表/卡片网格快速预览，避免拉取数 MB 原图。
+    pub async fn ensure_private_thumb(&self, sha256: &str) -> Option<PathBuf> {
+        let target = self.private_thumb_path(sha256);
+        if target.is_file() {
+            return Some(target);
+        }
+        let source = self.blob_file_path(sha256);
+        if !source.is_file() {
+            return None;
+        }
+        let target_clone = target.clone();
+        let res = spawn_blocking(move || make_thumb(&source, &target_clone, 400)).await;
+        match res {
+            Ok(Ok(())) => Some(target),
+            Ok(Err(e)) => {
+                warn!("生成私有缩略图失败 ({sha256}): {e}");
+                None
+            }
+            Err(e) => {
+                warn!("生成私有缩略图线程异常 ({sha256}): {e}");
+                None
             }
         }
     }
@@ -72,23 +110,34 @@ fn thumb_file_name(public_name: &str) -> String {
 /// 内容 sniff (image::open 在 0.24 默认按扩展名判格式, 会误判 Unknown)。
 /// new_with_quality 在 image 0.25 被移除, 这是 workspace 锁 0.24.9 的原因。
 #[allow(deprecated)]
-fn make_thumb(source: &Path, target: &Path) -> image::ImageResult<()> {
+fn make_thumb(source: &Path, target: &Path, max_edge: u32) -> image::ImageResult<()> {
     let img = image::io::Reader::open(source)?
         .with_guessed_format()?
         .decode()?;
-    let thumb = img.thumbnail(THUMB_MAX_EDGE, THUMB_MAX_EDGE);
+    let thumb = img.thumbnail(max_edge, max_edge);
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let staging = target.with_extension("webp.tmp");
-    let mut out = std::fs::File::create(&staging)?;
-    let encoder = image::codecs::webp::WebPEncoder::new_with_quality(
-        &mut out,
-        image::codecs::webp::WebPQuality::lossy(THUMB_QUALITY),
-    );
-    thumb.write_with_encoder(encoder)?;
-    drop(out);
-    std::fs::rename(&staging, target)?;
+    let staging = target.with_extension(format!("webp.{}.tmp", uuid::Uuid::new_v4()));
+    let write_res = (|| -> image::ImageResult<()> {
+        let file = std::fs::File::create(&staging)?;
+        let mut out = std::io::BufWriter::new(file);
+        let encoder = image::codecs::webp::WebPEncoder::new_with_quality(
+            &mut out,
+            image::codecs::webp::WebPQuality::lossy(THUMB_QUALITY),
+        );
+        thumb.write_with_encoder(encoder)?;
+        std::io::Write::flush(&mut out)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&staging, target) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e.into());
+    }
     Ok(())
 }
 

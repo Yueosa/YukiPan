@@ -4,19 +4,21 @@
 //! + public/images/ 下的公开 hardlink (server 生成的公开名, 用户输入不进文件名)。
 //! 配额走 images 空间 (文档第 6 章: 图床 2G 引用配额 + 20MB 单文件 + 扩展名白名单)。
 
+use std::collections::HashSet;
+
 use axum::Json;
 use axum::extract::{Multipart, Query, State};
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use yukipan_fs::LogicalPath;
+use yukipan_fs::{DataRoot, LogicalPath};
 use yukipan_store::{ImageRef, Space, normalize_tag_name};
 
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
-use crate::util::{content_length, internal_io, multipart_err, stream_to_tmp};
+use crate::util::{content_length, internal_io, multipart_err};
 use crate::wire::Envelope;
 use tracing::warn;
 
@@ -114,6 +116,41 @@ pub struct ShareReq {
     album_id: Option<Uuid>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AlbumFilenamesQuery {
+    album_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShareDirReq {
+    pub path: String,
+    pub album_id: Option<Uuid>,
+    pub album_name: Option<String>,
+    pub recursive: Option<bool>,
+    pub skip_duplicate_name: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShareBatchReq {
+    pub paths: Vec<String>,
+    pub album_id: Option<Uuid>,
+    pub album_name: Option<String>,
+    pub recursive: Option<bool>,
+    pub skip_duplicate_name: Option<bool>,
+}
+
+/// 批量/目录分享到图床的汇总结果。
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ShareBatchResp {
+    pub album: AlbumView,
+    pub album_created: bool,
+    pub shared: u64,
+    pub deduped: u64,
+    pub skipped_duplicate_names: Vec<String>,
+    pub skipped_non_images: u64,
+    pub skipped_too_large: Vec<String>,
+}
+
 fn image_view(state: &AppState, i: ImageRef) -> ImageView {
     let thumb_url = state.blobs.thumb_url(&i.public_name);
     ImageView {
@@ -130,7 +167,16 @@ fn image_view(state: &AppState, i: ImageRef) -> ImageView {
     }
 }
 
-/// `GET /api/albums` — 公开, 全部相册带图片数与封面。
+fn album_cover_url(state: &AppState, cover: Option<String>) -> Option<String> {
+    cover.map(|c| {
+        state
+            .blobs
+            .thumb_url(&c)
+            .unwrap_or_else(|| format!("{PUBLIC_URL_PREFIX}{c}"))
+    })
+}
+
+/// `GET /api/albums` — 公开, 全部相册带图片数与缩略图封面 (无缩略图时回退原图)。
 pub async fn list_albums(
     State(state): State<AppState>,
 ) -> Result<Json<Envelope<Vec<AlbumView>>>, ApiError> {
@@ -144,7 +190,7 @@ pub async fn list_albums(
             name: a.name,
             is_default: a.is_default,
             image_count: a.image_count,
-            cover_url: a.cover.map(|c| format!("{PUBLIC_URL_PREFIX}{c}")),
+            cover_url: album_cover_url(&state, a.cover),
         })
         .collect();
     Ok(Json(Envelope::ok(albums)))
@@ -219,15 +265,16 @@ pub async fn delete_album(
     Ok(Json(Envelope::ok(())))
 }
 
-/// `POST /api/images/upload` — multipart `file`, 可选 `album_id` / `tags` (JSON 数组字符串)。
-/// 扩展名白名单 + 单文件上限 (流式截断) + 两道配额闸; 同 hash 已在墙直接回旧图
-/// (文档第 6 章: 不新建、不加配额)。
+/// `POST /api/images/upload` — multipart `file` + 可选 `album_id` / `tags` (任意字段顺序)。
+/// 扩展名白名单 + 单文件上限 (流式截断) + 两道配额闸; 同册已有同 hash 直接回旧图。
 pub async fn upload(
     user: AuthUser,
     State(state): State<AppState>,
     headers: HeaderMap,
     mut mp: Multipart,
 ) -> Result<Json<Envelope<ImageUploadResp>>, ApiError> {
+    use tokio::io::AsyncWriteExt;
+
     let uid = user.0.id;
     let limit = state.config.quota.images_limit;
     let max_file = state.config.quota.images_max_file;
@@ -242,13 +289,63 @@ pub async fn upload(
     let tmp_dir = state.blobs.data_root().join("tmp");
     std::fs::create_dir_all(&tmp_dir).map_err(internal_io)?;
     let tmp = tmp_dir.join(Uuid::new_v4().to_string());
-    let filename = match stream_to_tmp(&mut mp, &tmp, Some(max_file)).await {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+
+    let mut filename: Option<String> = None;
+    let mut album_id: Option<Uuid> = None;
+    let mut tags: Option<Vec<String>> = None;
+
+    let parse_res: Result<(), ApiError> = async {
+        while let Some(mut field) = mp.next_field().await.map_err(multipart_err)? {
+            match field.name() {
+                Some("file") => {
+                    let fname = field
+                        .file_name()
+                        .map(str::to_owned)
+                        .ok_or_else(|| ApiError::bad_request("file 字段缺少文件名"))?;
+                    let mut file = tokio::fs::File::create(&tmp).await.map_err(internal_io)?;
+                    let mut written = 0u64;
+                    while let Some(chunk) = field.chunk().await.map_err(multipart_err)? {
+                        written += chunk.len() as u64;
+                        if written > max_file {
+                            return Err(ApiError::too_large("单文件超过大小上限"));
+                        }
+                        file.write_all(&chunk).await.map_err(internal_io)?;
+                    }
+                    file.flush().await.map_err(internal_io)?;
+                    filename = Some(fname);
+                }
+                Some("album_id") => {
+                    let text = field.text().await.map_err(multipart_err)?;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        album_id = Some(
+                            Uuid::parse_str(trimmed)
+                                .map_err(|_| ApiError::bad_request("album_id 不合法"))?,
+                        );
+                    }
+                }
+                Some("tags") => {
+                    let text = field.text().await.map_err(multipart_err)?;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        tags = Some(
+                            serde_json::from_str(trimmed)
+                                .map_err(|_| ApiError::bad_request("tags 需为 JSON 数组字符串"))?,
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
-    };
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = parse_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
     let Some(filename) = filename else {
         let _ = std::fs::remove_file(&tmp);
         return Err(ApiError::bad_request("multipart 缺少 file 字段"));
@@ -256,15 +353,6 @@ pub async fn upload(
     let Some(ext) = image_ext(&filename) else {
         let _ = std::fs::remove_file(&tmp);
         return Err(ApiError::bad_request("不是允许的图片格式 (jpg/jpeg/png/gif/webp/avif)"));
-    };
-
-    // 可选的相册与标签字段 (multipart 文本字段, 在 file 之后读)。
-    let (album_id, tags) = match read_upload_options(&mut mp).await {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
     };
 
     let resp = finish_image_upload(&state, uid, &tmp, &filename, &ext, album_id, tags, limit).await;
@@ -282,18 +370,20 @@ pub async fn instant(
     Json(req): Json<InstantReq>,
 ) -> Result<Json<Envelope<ImageUploadResp>>, ApiError> {
     let uid = user.0.id;
-    if !is_sha256_hex(&req.sha256) {
+    let sha = req.sha256.to_ascii_lowercase();
+    if !is_sha256_hex(&sha) {
         return Err(ApiError::bad_request("sha256 不合法"));
     }
     let Some(ext) = image_ext(&req.name) else {
         return Err(ApiError::bad_request("不是允许的图片格式 (jpg/jpeg/png/gif/webp/avif)"));
     };
+    validate_tags(&req.tags)?;
     let album = resolve_album(&state, uid, req.album_id).await?;
 
     // 同册已有同 hash → 直接回那张, 不加配额。
     if let Some(existing) = state
         .store
-        .find_image_in_album(uid, album, &req.sha256)
+        .find_image_in_album(uid, album, &sha)
         .await?
     {
         return Ok(Json(Envelope::ok(ImageUploadResp {
@@ -303,16 +393,19 @@ pub async fn instant(
     }
 
     // 双条件: 库里有 hash 且用户已持指向; 「不存在」与「不让你传」同回 404 (防探测)。
-    let actual = state.blobs.blob_size(&req.sha256).await?;
-    let owned = state.blobs.user_has_any_ref(uid, &req.sha256).await?;
+    let actual = state.blobs.blob_size(&sha).await?;
+    let owned = state.blobs.user_has_any_ref(uid, &sha).await?;
     let (Some(actual), true) = (actual, owned) else {
         return Err(ApiError::not_found("内容不存在或不可秒传"));
     };
     if req.size != actual {
         return Err(ApiError::bad_request("声明大小与内容不符"));
     }
-    let image = hang_image(&state, uid, album, &req.name, &ext, &req.sha256, actual).await?;
-    let image = apply_tags(&state, uid, image, req.tags).await?;
+    if actual > state.config.quota.images_max_file {
+        return Err(ApiError::too_large("单文件超过图床大小上限"));
+    }
+    let image = hang_image(&state, uid, album, &req.name, &ext, &sha, actual).await?;
+    let image = apply_tags_or_rollback(&state, uid, image, req.tags).await?;
     Ok(Json(Envelope::ok(ImageUploadResp {
         image: image_view(&state, image),
         deduped: false,
@@ -382,6 +475,9 @@ pub async fn share(
     let Some((sha256, size)) = state.blobs.get_private_ref(uid, &path).await? else {
         return Err(ApiError::not_found("私有路径不存在或不是文件"));
     };
+    if size > state.config.quota.images_max_file {
+        return Err(ApiError::too_large("单文件超过图床大小上限"));
+    }
     let album = resolve_album(&state, uid, req.album_id).await?;
     if let Some(existing) = state.store.find_image_in_album(uid, album, &sha256).await? {
         return Ok(Json(Envelope::ok(ImageUploadResp {
@@ -396,7 +492,241 @@ pub async fn share(
     })))
 }
 
-/// upload 的收编链: 配额闸 → ingest → 墙上判重 → 记账 → 公开 hardlink → 指向 → 标签。
+/// `GET /api/albums/filenames?album_id=` — 登录: 返回该相册下所有图片的原始文件名 (重名预检用)。
+pub async fn list_album_filenames(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<AlbumFilenamesQuery>,
+) -> Result<Json<Envelope<Vec<String>>>, ApiError> {
+    let names = state
+        .store
+        .list_album_orig_names(user.0.id, q.album_id)
+        .await?;
+    Ok(Json(Envelope::ok(names)))
+}
+
+/// `POST /api/images/share-dir` — 把私有存储中的整个目录一键暴露到公开图床相册
+/// (不复制字节, 仅建 hardlink 与指向; 默认按目录名复用或新建相册)。
+pub async fn share_dir(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ShareDirReq>,
+) -> Result<Json<Envelope<ShareBatchResp>>, ApiError> {
+    let path = LogicalPath::parse(&req.path)?;
+    let root = private_user_root(&state, user.0.id)?;
+    let abs = root.resolve_existing(&path)?;
+    let meta = std::fs::metadata(&abs).map_err(internal_io)?;
+    if !meta.is_dir() {
+        return Err(ApiError::bad_request("指定路径不是目录"));
+    }
+    let resp = share_paths_impl(
+        &state,
+        user.0.id,
+        &[path],
+        req.album_id,
+        req.album_name.as_deref(),
+        req.recursive.unwrap_or(true),
+        req.skip_duplicate_name.unwrap_or(true),
+    )
+    .await?;
+    Ok(Json(Envelope::ok(resp)))
+}
+
+/// `POST /api/images/share-batch` — 多选私有文件/目录批量分享到指定(或新建)相册。
+pub async fn share_batch(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ShareBatchReq>,
+) -> Result<Json<Envelope<ShareBatchResp>>, ApiError> {
+    if req.paths.is_empty() {
+        return Err(ApiError::bad_request("请至少选择一个文件或目录"));
+    }
+    if req.paths.len() > 500 {
+        return Err(ApiError::bad_request("单次最多批量分享 500 项"));
+    }
+    let mut parsed = Vec::with_capacity(req.paths.len());
+    for raw in &req.paths {
+        parsed.push(LogicalPath::parse(raw)?);
+    }
+    let resp = share_paths_impl(
+        &state,
+        user.0.id,
+        &parsed,
+        req.album_id,
+        req.album_name.as_deref(),
+        req.recursive.unwrap_or(true),
+        req.skip_duplicate_name.unwrap_or(true),
+    )
+    .await?;
+    Ok(Json(Envelope::ok(resp)))
+}
+
+async fn share_paths_impl(
+    state: &AppState,
+    uid: Uuid,
+    paths: &[LogicalPath],
+    album_id: Option<Uuid>,
+    album_name: Option<&str>,
+    recursive: bool,
+    skip_duplicate_name: bool,
+) -> Result<ShareBatchResp, ApiError> {
+    let root = private_user_root(state, uid)?;
+
+    // 先校验并收集候选私有文件 (按逻辑路径去重, 设单次展开上限防误选万图超时),
+    // 确认路径均合法后再解析/新建相册, 避免失败留空相册。
+    const MAX_EXPAND: usize = 1000;
+    let mut seen_paths = HashSet::new();
+    let mut candidates: Vec<(String, String, u64)> = Vec::new();
+    for path in paths {
+        let abs = root.resolve_existing(path)?;
+        let meta = std::fs::metadata(&abs).map_err(internal_io)?;
+        if meta.is_dir() {
+            let refs = if path.is_root() {
+                let mut all = Vec::new();
+                for entry in root.list_dir(path)? {
+                    let child = LogicalPath::parse(&entry.name)?;
+                    if entry.is_dir {
+                        if recursive {
+                            all.extend(state.blobs.list_private_refs_under(uid, &child).await?);
+                        }
+                    } else if let Some((sha, size)) = state.blobs.get_private_ref(uid, &child).await? {
+                        all.push(yukipan_store::PrivateRef {
+                            path: child.to_string(),
+                            sha256: sha,
+                            size,
+                        });
+                    }
+                }
+                all
+            } else {
+                state.blobs.list_private_refs_under(uid, path).await?
+            };
+            for r in refs {
+                if !recursive && !is_direct_child(path, &r.path) {
+                    continue;
+                }
+                if seen_paths.insert(r.path.clone()) {
+                    if candidates.len() >= MAX_EXPAND {
+                        return Err(ApiError::bad_request(format!(
+                            "单次最多批量分享 {MAX_EXPAND} 个文件"
+                        )));
+                    }
+                    candidates.push((r.path, r.sha256, r.size));
+                }
+            }
+        } else {
+            let key = path.to_string();
+            if seen_paths.insert(key.clone()) {
+                let Some((sha256, size)) = state.blobs.get_private_ref(uid, path).await? else {
+                    continue;
+                };
+                if candidates.len() >= MAX_EXPAND {
+                    return Err(ApiError::bad_request(format!(
+                        "单次最多批量分享 {MAX_EXPAND} 个文件"
+                    )));
+                }
+                candidates.push((key, sha256, size));
+            }
+        }
+    }
+
+    let (target_album_id, album_created) = match album_id {
+        Some(id) => (resolve_album(state, uid, Some(id)).await?, false),
+        None => match album_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                let (album, created) = state.store.find_or_create_album(uid, name).await?;
+                (album.id, created)
+            }
+            None => (resolve_album(state, uid, None).await?, false),
+        },
+    };
+
+    let mut existing_names: HashSet<String> = state
+        .store
+        .list_album_orig_names(uid, target_album_id)
+        .await?
+        .into_iter()
+        .collect();
+    let max_file = state.config.quota.images_max_file;
+
+    let mut shared = 0u64;
+    let mut deduped = 0u64;
+    let mut skipped_non_images = 0u64;
+    let mut skipped_duplicate_names = Vec::new();
+    let mut skipped_too_large = Vec::new();
+
+    for (rel_path, sha256, size) in candidates {
+        let orig_name = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+        let Some(ext) = image_ext(orig_name) else {
+            skipped_non_images += 1;
+            continue;
+        };
+        if size > max_file {
+            skipped_too_large.push(orig_name.to_string());
+            continue;
+        }
+        if state
+            .store
+            .find_image_in_album(uid, target_album_id, &sha256)
+            .await?
+            .is_some()
+        {
+            deduped += 1;
+            continue;
+        }
+        if skip_duplicate_name && existing_names.contains(orig_name) {
+            skipped_duplicate_names.push(orig_name.to_string());
+            continue;
+        }
+        hang_image(state, uid, target_album_id, orig_name, &ext, &sha256, size).await?;
+        existing_names.insert(orig_name.to_string());
+        shared += 1;
+    }
+
+    let summary = state
+        .store
+        .get_album_summary(target_album_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("相册不存在"))?;
+    Ok(ShareBatchResp {
+        album: AlbumView {
+            id: summary.id,
+            name: summary.name,
+            is_default: summary.is_default,
+            image_count: summary.image_count,
+            cover_url: album_cover_url(state, summary.cover),
+        },
+        album_created,
+        shared,
+        deduped,
+        skipped_duplicate_names,
+        skipped_non_images,
+        skipped_too_large,
+    })
+}
+
+fn private_user_root(state: &AppState, uid: Uuid) -> Result<DataRoot, ApiError> {
+    let dir = state
+        .blobs
+        .data_root()
+        .join("private")
+        .join(uid.to_string());
+    std::fs::create_dir_all(&dir).map_err(internal_io)?;
+    Ok(DataRoot::new(dir)?)
+}
+
+fn is_direct_child(dir: &LogicalPath, full_path: &str) -> bool {
+    if dir.is_root() {
+        !full_path.contains('/')
+    } else {
+        let prefix = format!("{dir}/");
+        full_path
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| !rest.contains('/'))
+    }
+}
+
+/// upload 的收编链: 先校验相册与标签 → 配额闸 → ingest → 同册判重 → 挂图 → 打标签(带回滚)。
 async fn finish_image_upload(
     state: &AppState,
     uid: Uuid,
@@ -407,24 +737,29 @@ async fn finish_image_upload(
     tags: Option<Vec<String>>,
     limit: u64,
 ) -> Result<ImageUploadResp, ApiError> {
+    validate_tags(&tags)?;
+    let album = resolve_album(state, uid, album_id).await?;
     let size = std::fs::metadata(tmp).map_err(internal_io)?.len();
     state.store.check_quota(uid, Space::Images, size, limit).await?;
     state.blobs.check_disk_reserve(state.config.quota.reserve)?;
     let outcome = state.blobs.ingest_blob(tmp, None).await?;
 
-    // 同 hash 已在墙 (任一相册): 直接回旧图, 不新建不加配额 (文档第 6 章)。
-    if let Some(existing) = state.store.find_image_by_hash(uid, &outcome.sha256).await? {
+    // 同册已有同 hash: 直接回旧图, 不新建不加配额 (与 instant/share 语义一致)。
+    if let Some(existing) = state
+        .store
+        .find_image_in_album(uid, album, &outcome.sha256)
+        .await?
+    {
         return Ok(ImageUploadResp {
-            image: image_view(&state, existing),
+            image: image_view(state, existing),
             deduped: true,
         });
     }
 
-    let album = resolve_album(state, uid, album_id).await?;
     let image = hang_image(state, uid, album, orig_name, ext, &outcome.sha256, outcome.size).await?;
-    let image = apply_tags(state, uid, image, tags).await?;
+    let image = apply_tags_or_rollback(state, uid, image, tags).await?;
     Ok(ImageUploadResp {
-        image: image_view(&state, image),
+        image: image_view(state, image),
         deduped: false,
     })
 }
@@ -470,8 +805,19 @@ async fn hang_image(
     }
 }
 
-/// 打标签失败不遮主流程? 不 — 标签是请求的一部分, 失败整体报错并回滚指向。
-async fn apply_tags(
+fn validate_tags(tags: &Option<Vec<String>>) -> Result<(), ApiError> {
+    if let Some(list) = tags {
+        for t in list {
+            if normalize_tag_name(t).is_empty() {
+                return Err(ApiError::bad_request("标签名不能为空白"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 打标签失败时反向回滚刚挂上的图片指向、公开文件、缩略图、配额与无引用 blob。
+async fn apply_tags_or_rollback(
     state: &AppState,
     uid: Uuid,
     image: ImageRef,
@@ -481,12 +827,14 @@ async fn apply_tags(
     if tags.is_empty() {
         return Ok(image);
     }
-    for t in &tags {
-        if normalize_tag_name(t).is_empty() {
-            return Err(ApiError::bad_request("标签名不能为空白"));
-        }
+    if let Err(e) = state.store.set_image_tags(uid, image.id, &tags).await {
+        let _ = state.store.delete_image(uid, image.id).await;
+        let _ = std::fs::remove_file(public_image_path(state, &image.public_name));
+        state.blobs.remove_thumb(&image.public_name);
+        rollback_usage(state, uid, image.size).await;
+        rollback_blob(state, &image.sha256).await;
+        return Err(e.into());
     }
-    state.store.set_image_tags(uid, image.id, &tags).await?;
     Ok(state
         .store
         .get_image(image.id)
@@ -506,34 +854,6 @@ async fn resolve_album(state: &AppState, uid: Uuid, album_id: Option<Uuid>) -> R
         }
         None => Ok(state.store.ensure_default_album(uid).await?.id),
     }
-}
-
-/// 读 file 之后的可选文本字段: album_id (uuid 字符串), tags (JSON 数组字符串)。
-async fn read_upload_options(
-    mp: &mut Multipart,
-) -> Result<(Option<Uuid>, Option<Vec<String>>), ApiError> {
-    let mut album_id = None;
-    let mut tags = None;
-    while let Some(field) = mp.next_field().await.map_err(multipart_err)? {
-        match field.name() {
-            Some("album_id") => {
-                let text = field.text().await.map_err(multipart_err)?;
-                album_id = Some(
-                    Uuid::parse_str(text.trim())
-                        .map_err(|_| ApiError::bad_request("album_id 不合法"))?,
-                );
-            }
-            Some("tags") => {
-                let text = field.text().await.map_err(multipart_err)?;
-                tags = Some(
-                    serde_json::from_str(&text)
-                        .map_err(|_| ApiError::bad_request("tags 需为 JSON 数组字符串"))?,
-                );
-            }
-            _ => {}
-        }
-    }
-    Ok((album_id, tags))
 }
 
 fn public_image_path(state: &AppState, public_name: &str) -> std::path::PathBuf {
@@ -576,6 +896,17 @@ async fn rollback_blob(state: &AppState, sha256: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_child_check() {
+        let root = LogicalPath::root();
+        assert!(is_direct_child(&root, "a.jpg"));
+        assert!(!is_direct_child(&root, "sub/a.jpg"));
+        let dir = LogicalPath::parse("trip/2026").unwrap();
+        assert!(is_direct_child(&dir, "trip/2026/a.jpg"));
+        assert!(!is_direct_child(&dir, "trip/2026/sub/a.jpg"));
+        assert!(!is_direct_child(&dir, "trip/20260/a.jpg"));
+    }
 
     #[test]
     fn image_ext_whitelist() {

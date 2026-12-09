@@ -107,6 +107,28 @@ impl BlobStore {
         Ok(yes)
     }
 
+    /// 批量按 hash 查当前用户在私有存储中已存在的路径 `(sha256, path)`。
+    pub async fn find_private_refs_by_hashes(
+        &self,
+        user_id: Uuid,
+        hashes: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT sha256, path
+             FROM private_refs
+             WHERE user_id = $1 AND sha256 = ANY($2)
+             ORDER BY path",
+        )
+        .bind(user_id)
+        .bind(hashes)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     /// 取某逻辑路径的私有区指向 (hash + 大小), 没有返回 None (分享到图床/访客用)。
     pub async fn get_private_ref(
         &self,
@@ -159,6 +181,36 @@ impl BlobStore {
              FROM private_refs r JOIN blobs b ON b.sha256 = r.sha256
              WHERE r.user_id = $1 AND (r.path = $2 OR starts_with(r.path, $2 || '/'))
              ORDER BY r.path",
+        )
+        .bind(user_id)
+        .bind(prefix.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(path, sha256, size)| PrivateRef {
+                path,
+                sha256,
+                size: size as u64,
+            })
+            .collect())
+    }
+
+    /// 原子删某路径 (文件或目录前缀) 下的所有私有区指向, 并返回真实被删行的 (path, sha256, size)。
+    /// 避免「先 list 再 delete」的竞态窗口导致并发新上传文件泄漏配额与孤儿 blob。
+    pub async fn delete_private_refs_under_returning(
+        &self,
+        user_id: Uuid,
+        prefix: &LogicalPath,
+    ) -> Result<Vec<PrivateRef>> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "WITH deleted AS (
+                 DELETE FROM private_refs
+                 WHERE user_id = $1 AND (path = $2 OR starts_with(path, $2 || '/'))
+                 RETURNING path, sha256
+             )
+             SELECT d.path, d.sha256, b.size
+             FROM deleted d JOIN blobs b ON b.sha256 = d.sha256",
         )
         .bind(user_id)
         .bind(prefix.as_str())
@@ -433,7 +485,10 @@ fn place_blob(blobs_dir: &Path, tmp: &Path, sha256: &str) -> std::io::Result<boo
             let placed = match std::fs::hard_link(&staging, &target) {
                 Ok(()) => true,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&staging);
+                    return Err(e);
+                }
             };
             let _ = std::fs::remove_file(&staging);
             Ok(placed)

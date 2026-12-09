@@ -76,10 +76,11 @@ impl Store {
     ) -> Result<u64> {
         let delta = i64::try_from(delta).map_err(|_| StoreError::TooLarge)?;
         let limit = i64::try_from(limit).map_err(|_| StoreError::TooLarge)?;
-        // 单行语句完成判限与加账, 靠 ON CONFLICT 的 WHERE 挡超额;
-        // 并发时行锁串行化, 后到者在新的 used_bytes 上重估。
+        // 单行语句完成判限与加账: 首次 INSERT 也带 WHERE $3 <= $4 防单次超限穿透,
+        // 已有行靠 ON CONFLICT 的 WHERE 挡超额; 并发时行锁串行化, 后到者在新的 used_bytes 上重估。
         let row: Option<(i64,)> = sqlx::query_as(
-            "INSERT INTO usage (user_id, space, used_bytes) VALUES ($1, $2, $3)
+            "INSERT INTO usage (user_id, space, used_bytes)
+             SELECT $1, $2, $3 WHERE $3 <= $4
              ON CONFLICT (user_id, space) DO UPDATE
              SET used_bytes = usage.used_bytes + EXCLUDED.used_bytes
              WHERE usage.used_bytes + EXCLUDED.used_bytes <= $4

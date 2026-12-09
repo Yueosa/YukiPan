@@ -14,6 +14,10 @@ export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = fn
 }
 
+export function notifyUnauthorized() {
+  unauthorizedHandler()
+}
+
 async function request(method, path, { query, body, skipAuthRedirect } = {}) {
   let qs = ''
   if (query) {
@@ -57,4 +61,9 @@ export function fsFileUrl(kind, path) {
   const params = new URLSearchParams({ path })
   if (import.meta.env.DEV) params.set('direct', '1')
   return `/api/fs/${kind}?${params.toString()}`
+}
+
+export function fsThumbUrl(path) {
+  const params = new URLSearchParams({ path })
+  return `/api/fs/thumb?${params.toString()}`
 }

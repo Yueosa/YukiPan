@@ -46,16 +46,16 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
   inset: 0;
   z-index: 60;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: center;
-  padding: 12vh 16px 16px;
+  padding: 20px 16px;
   background: rgba(24, 23, 18, .38);
   backdrop-filter: blur(2px);
 }
 
 .modal {
   width: min(460px, 100%);
-  max-height: 76vh;
+  max-height: 86vh;
   display: flex;
   flex-direction: column;
   box-shadow: 0 18px 50px rgba(24, 23, 18, .22);
@@ -85,7 +85,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
 
 .modal__foot {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 12px 18px 16px;
   border-top: 1px solid var(--softer);
