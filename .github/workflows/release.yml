@@ -47,6 +47,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.41.4'
           cache: true
 
       - name: Install dependencies
@@ -60,7 +61,7 @@ jobs:
           flutter test
 
       - name: Build Android Release APK
-        run: flutter build apk --release --android-skip-build-dependency-validation
+        run: flutter build apk --release
 
       - name: Stage APK artifact
         run: |
@@ -105,6 +106,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.41.4'
           cache: true
 
       - name: Install dependencies
