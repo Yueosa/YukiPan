@@ -8,6 +8,11 @@ class UserInfo {
         id: j['id'] as String,
         username: j['username'] as String,
       );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'username': username,
+      };
 }
 
 class SpaceQuota {
@@ -22,6 +27,11 @@ class SpaceQuota {
         used: (j['used'] as num).toInt(),
         limit: (j['limit'] as num).toInt(),
       );
+
+  Map<String, dynamic> toJson() => {
+        'used': used,
+        'limit': limit,
+      };
 }
 
 class DiskView {
@@ -34,6 +44,11 @@ class DiskView {
         free: (j['free'] as num).toInt(),
         reserve: (j['reserve'] as num).toInt(),
       );
+
+  Map<String, dynamic> toJson() => {
+        'free': free,
+        'reserve': reserve,
+      };
 }
 
 class QuotaView {
@@ -55,6 +70,13 @@ class QuotaView {
         guest: SpaceQuota.fromJson(j['guest'] as Map<String, dynamic>),
         disk: DiskView.fromJson(j['disk'] as Map<String, dynamic>),
       );
+
+  Map<String, dynamic> toJson() => {
+        'private': privateSpace.toJson(),
+        'images': images.toJson(),
+        'guest': guest.toJson(),
+        'disk': disk.toJson(),
+      };
 }
 
 class FsEntry {
@@ -78,6 +100,13 @@ class FsEntry {
             ? DateTime.tryParse(j['modified'] as String)
             : null,
       );
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'is_dir': isDir,
+        'size': size,
+        'modified': modified?.toIso8601String(),
+      };
 }
 
 class UploadResp {
@@ -123,6 +152,14 @@ class AlbumView {
         imageCount: (j['image_count'] as num).toInt(),
         coverUrl: j['cover_url'] as String?,
       );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'is_default': isDefault,
+        'image_count': imageCount,
+        'cover_url': coverUrl,
+      };
 }
 
 class TagView {
@@ -141,6 +178,29 @@ class TagView {
         name: j['name'] as String,
         count: (j['count'] as num).toInt(),
       );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'count': count,
+      };
+}
+
+class MonthBucket {
+  final String month;
+  final int count;
+
+  const MonthBucket({required this.month, required this.count});
+
+  factory MonthBucket.fromJson(Map<String, dynamic> j) => MonthBucket(
+        month: j['month'] as String,
+        count: (j['count'] as num).toInt(),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'month': month,
+        'count': count,
+      };
 }
 
 class ImageView {
@@ -148,6 +208,12 @@ class ImageView {
   final String url;
   final String? thumbUrl;
   final String origName;
+  final String title;
+  final String description;
+  final DateTime? takenAt;
+  final int? width;
+  final int? height;
+  final bool isFavorite;
   final String sha256;
   final int size;
   final String albumId;
@@ -160,6 +226,12 @@ class ImageView {
     required this.url,
     required this.thumbUrl,
     required this.origName,
+    this.title = '',
+    this.description = '',
+    this.takenAt,
+    this.width,
+    this.height,
+    this.isFavorite = false,
     required this.sha256,
     required this.size,
     required this.albumId,
@@ -168,11 +240,57 @@ class ImageView {
     required this.createdAt,
   });
 
+  String get displayTitle => title.trim().isNotEmpty ? title.trim() : origName;
+
+  DateTime get effectiveDate => takenAt ?? createdAt;
+
+  double? get aspectRatio =>
+      (width != null && height != null && height! > 0) ? width! / height! : null;
+
+  ImageView copyWith({
+    String? title,
+    String? description,
+    DateTime? takenAt,
+    bool clearTakenAt = false,
+    int? width,
+    int? height,
+    bool? isFavorite,
+    String? albumId,
+    String? albumName,
+    List<String>? tags,
+  }) =>
+      ImageView(
+        id: id,
+        url: url,
+        thumbUrl: thumbUrl,
+        origName: origName,
+        title: title ?? this.title,
+        description: description ?? this.description,
+        takenAt: clearTakenAt ? null : (takenAt ?? this.takenAt),
+        width: width ?? this.width,
+        height: height ?? this.height,
+        isFavorite: isFavorite ?? this.isFavorite,
+        sha256: sha256,
+        size: size,
+        albumId: albumId ?? this.albumId,
+        albumName: albumName ?? this.albumName,
+        tags: tags ?? this.tags,
+        createdAt: createdAt,
+      );
+
   factory ImageView.fromJson(Map<String, dynamic> j) => ImageView(
         id: j['id'] as String,
         url: j['url'] as String,
         thumbUrl: j['thumb_url'] as String?,
         origName: j['orig_name'] as String,
+        title: (j['title'] as String?) ?? '',
+        description: (j['description'] as String?) ?? '',
+        takenAt: j['taken_at'] != null
+            ? DateTime.tryParse(j['taken_at'] as String)
+            : null,
+        width: (j['width'] as num?)?.toInt(),
+        height: (j['height'] as num?)?.toInt(),
+        isFavorite: (j['is_favorite'] as bool?) ?? false,
         sha256: j['sha256'] as String,
         size: (j['size'] as num).toInt(),
         albumId: j['album_id'] as String,
@@ -180,6 +298,25 @@ class ImageView {
         tags: ((j['tags'] as List?) ?? const []).cast<String>(),
         createdAt: DateTime.parse(j['created_at'] as String),
       );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'url': url,
+        'thumb_url': thumbUrl,
+        'orig_name': origName,
+        'title': title,
+        'description': description,
+        'taken_at': takenAt?.toIso8601String(),
+        'width': width,
+        'height': height,
+        'is_favorite': isFavorite,
+        'sha256': sha256,
+        'size': size,
+        'album_id': albumId,
+        'album_name': albumName,
+        'tags': tags,
+        'created_at': createdAt.toIso8601String(),
+      };
 }
 
 class ImageUploadResp {

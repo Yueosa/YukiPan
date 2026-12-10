@@ -15,6 +15,18 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
+class HealthProbeResult {
+  final bool ok;
+  final int rttMs;
+  final String? error;
+
+  const HealthProbeResult({
+    required this.ok,
+    required this.rttMs,
+    this.error,
+  });
+}
+
 /// YukiPan 全量 HTTP API 客户端：
 /// 登录时从 Set-Cookie 提取 yukipan_session，后续请求同时携带 Cookie 与 Bearer 头，
 /// 既兼容旧版线上服务端，又兼容新版后端与局域网 HTTP 调试环境。
@@ -82,6 +94,30 @@ class YukiApiClient {
           options.headers['Authorization'] = 'Bearer $token';
         }
         handler.next(options);
+      },
+      onError: (err, handler) async {
+        final req = err.requestOptions;
+        final attempt = (req.extra['_retry'] as int?) ?? 0;
+        final retryable = req.method.toUpperCase() == 'GET' &&
+            req.extra['noRetry'] != true &&
+            attempt < 2 &&
+            (err.type == DioExceptionType.connectionTimeout ||
+                err.type == DioExceptionType.connectionError ||
+                err.type == DioExceptionType.unknown);
+        if (!retryable) {
+          handler.next(err);
+          return;
+        }
+        await Future<void>.delayed(
+          Duration(milliseconds: attempt == 0 ? 250 : 600),
+        );
+        req.extra['_retry'] = attempt + 1;
+        try {
+          final res = await _dio.fetch<dynamic>(req);
+          handler.resolve(res);
+        } on DioException catch (e) {
+          handler.next(e);
+        }
       },
     ));
   }
@@ -156,14 +192,56 @@ class YukiApiClient {
     }
   }
 
-  // ---------- 探活与登录 ----------
+  // ---------- 探活、测速与登录 ----------
 
   Future<bool> health() async {
-    final resp = await _send(() => _dio.get<dynamic>('/api/health'));
-    final body = resp.data;
-    return resp.statusCode == 200 &&
-        body is Map<String, dynamic> &&
-        body['ok'] == true;
+    final res = await probeHealth();
+    return res.ok;
+  }
+
+  /// 探测 `/api/health` 并返回精确 RTT 耗时（毫秒），禁用自动重试以真实反映链路质量。
+  Future<HealthProbeResult> probeHealth() async {
+    if (_baseUrl.isEmpty) {
+      return const HealthProbeResult(ok: false, rttMs: 0, error: '尚未配置服务器地址');
+    }
+    final sw = Stopwatch()..start();
+    try {
+      final resp = await _dio.get<dynamic>(
+        '/api/health',
+        options: Options(
+          sendTimeout: const Duration(seconds: 8),
+          receiveTimeout: const Duration(seconds: 8),
+          extra: const {'noRetry': true},
+        ),
+      );
+      sw.stop();
+      final body = resp.data;
+      final ok = resp.statusCode == 200 &&
+          body is Map<String, dynamic> &&
+          body['ok'] == true;
+      return HealthProbeResult(
+        ok: ok,
+        rttMs: sw.elapsedMilliseconds,
+        error: ok ? null : '服务端返回状态 ${resp.statusCode}',
+      );
+    } on DioException catch (e) {
+      sw.stop();
+      return HealthProbeResult(
+        ok: false,
+        rttMs: sw.elapsedMilliseconds,
+        error: e.type == DioExceptionType.connectionTimeout ||
+                e.type == DioExceptionType.receiveTimeout
+            ? '连接超时'
+            : '网络不可达，请检查地址与网络',
+      );
+    } catch (e) {
+      sw.stop();
+      return HealthProbeResult(
+        ok: false,
+        rttMs: sw.elapsedMilliseconds,
+        error: e.toString(),
+      );
+    }
   }
 
   Future<(UserInfo, String)> login(String username, String password) async {
@@ -434,9 +512,30 @@ class YukiApiClient {
     );
   }
 
+  Future<List<MonthBucket>> listImageMonths({String? albumId}) async {
+    final query = <String, dynamic>{};
+    if (albumId != null && albumId.isNotEmpty) query['album_id'] = albumId;
+    final resp = await _send(() => _dio.get<dynamic>(
+          '/api/images/months',
+          queryParameters: query.isEmpty ? null : query,
+        ));
+    return _unwrap(
+      resp,
+      (d) => (d as List)
+          .map((e) => MonthBucket.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+
   Future<PageData<ImageView>> listImages({
     String? albumId,
     String? tag,
+    List<String>? tags,
+    String? q,
+    bool? favorite,
+    String? orientation,
+    String? month,
+    String? sort,
     int page = 1,
     int perPage = 40,
   }) async {
@@ -446,6 +545,14 @@ class YukiApiClient {
     };
     if (albumId != null && albumId.isNotEmpty) query['album_id'] = albumId;
     if (tag != null && tag.isNotEmpty) query['tag'] = tag;
+    if (tags != null && tags.isNotEmpty) query['tags'] = tags.join(',');
+    if (q != null && q.trim().isNotEmpty) query['q'] = q.trim();
+    if (favorite == true) query['favorite'] = 'true';
+    if (orientation != null && orientation.isNotEmpty) {
+      query['orientation'] = orientation;
+    }
+    if (month != null && month.isNotEmpty) query['month'] = month;
+    if (sort != null && sort.isNotEmpty) query['sort'] = sort;
     final resp = await _send(() => _dio.get<dynamic>(
           '/api/images/list',
           queryParameters: query,
@@ -461,6 +568,53 @@ class YukiApiClient {
         perPage: (map['per_page'] as num).toInt(),
       );
     });
+  }
+
+  Future<ImageView> updateImageMeta({
+    required String id,
+    String? title,
+    String? description,
+    DateTime? takenAt,
+    bool clearTakenAt = false,
+    bool? isFavorite,
+    String? albumId,
+  }) async {
+    final body = <String, dynamic>{'id': id};
+    if (title != null) body['title'] = title;
+    if (description != null) body['description'] = description;
+    if (clearTakenAt) {
+      body['clear_taken_at'] = true;
+    } else if (takenAt != null) {
+      body['taken_at'] = takenAt.toUtc().toIso8601String();
+    }
+    if (isFavorite != null) body['is_favorite'] = isFavorite;
+    if (albumId != null && albumId.isNotEmpty) body['album_id'] = albumId;
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/images/meta',
+          data: body,
+        ));
+    return _unwrap(resp, (d) => ImageView.fromJson(d as Map<String, dynamic>));
+  }
+
+  Future<int> batchUpdateImages({
+    required List<String> ids,
+    String? albumId,
+    bool? isFavorite,
+    List<String>? addTags,
+    String? titlePrefix,
+  }) async {
+    final body = <String, dynamic>{'ids': ids};
+    if (albumId != null && albumId.isNotEmpty) body['album_id'] = albumId;
+    if (isFavorite != null) body['is_favorite'] = isFavorite;
+    if (addTags != null && addTags.isNotEmpty) body['add_tags'] = addTags;
+    if (titlePrefix != null && titlePrefix.isNotEmpty) {
+      body['title_prefix'] = titlePrefix;
+    }
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/images/batch-meta',
+          data: body,
+        ));
+    return _unwrap(resp, (d) => ((d as Map<String, dynamic>)['updated'] as num).toInt());
   }
 
   Future<ImageUploadResp> instantImage({

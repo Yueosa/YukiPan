@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { xhrUpload } from '../upload'
-import { auth, toast, absoluteUrl, copyText, initAuth } from '../store'
+import { auth, toast, absoluteUrl, copyText, initAuth, syncRev } from '../store'
 import { fmtBytes, fmtTime, normalizeGuestCode, groupGuestCode } from '../format'
 import Icon from '../components/Icon.vue'
 import LinkCard from '../components/LinkCard.vue'
@@ -458,6 +458,19 @@ watch(
       manage.page = 1
       keys.items = []
       keys.created = null
+    }
+  },
+)
+
+watch(
+  () => syncRev.guest,
+  () => {
+    if (auth.user && manage.open) {
+      loadList(manage.page)
+      loadKeys()
+    }
+    if (gate.entered && gate.code) {
+      loadKeyFiles(gate.code)
     }
   },
 )

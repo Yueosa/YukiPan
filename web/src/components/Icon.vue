@@ -32,6 +32,14 @@ const paths = {
   grid: 'M2.2 2.2h4.6v4.6H2.2ZM9.2 2.2h4.6v4.6H9.2ZM2.2 9.2h4.6v4.6H2.2ZM9.2 9.2h4.6v4.6H9.2Z',
   list: 'M2.5 4h11M2.5 8h11M2.5 12h11',
   key: 'M10.2 3a3.3 3.3 0 1 0 2.5 5.4L6.2 14H3v-2.6l4.6-4.6A3.3 3.3 0 0 0 10.2 3Zm.5 2.3h.01',
+  search: 'M7.2 12.2a5 5 0 1 0 0-10 5 5 0 0 0 0 10Zm3.7-1.3L14 14',
+  sliders: 'M2.5 4.5h3.5m3 0h4.5M7.5 3v3M2.5 8h7m3 0h1M11 6.5v3M2.5 11.5h2m3 0h6M6 10v3',
+  star: 'M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6 4.2 13.6l.7-4.3-3.1-3 4.3-.6L8 1.8Z',
+  starFill: 'M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6 4.2 13.6l.7-4.3-3.1-3 4.3-.6L8 1.8Z',
+  sort: 'M4.5 3v10m0 0-2-2m2 2 2-2M11.5 13V3m0 0-2 2m2-2 2 2',
+  calendar: 'M2.5 4.5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-8ZM5.5 2v2.5M10.5 2v2.5M2.5 7h11',
+  info: 'M8 14a6 6 0 1 0 0-12 6 6 0 0 0 0 12Zm0-6.5v3.5M8 5.2h.01',
+  markdown: 'M1.8 4h12.4a.8.8 0 0 1 .8.8v6.4a.8.8 0 0 1-.8.8H1.8a.8.8 0 0 1-.8-.8V4.8a.8.8 0 0 1 .8-.8ZM3.4 10V6l1.8 2 1.8-2v4M11.4 6v4m0 0-1.6-1.6m1.6 1.6L13 8.4',
 }
 </script>
 
@@ -40,7 +48,7 @@ const paths = {
     :width="size"
     :height="size"
     viewBox="0 0 16 16"
-    fill="none"
+    :fill="props.name === 'starFill' ? 'currentColor' : 'none'"
     stroke="currentColor"
     stroke-width="1.3"
     stroke-linecap="round"

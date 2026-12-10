@@ -40,6 +40,7 @@ class _FilesScreenState extends State<FilesScreen> {
   List<FsEntry> _entries = [];
   bool _loading = false;
   String? _error;
+  int _refreshSeq = 0;
 
   final Set<String> _selected = {};
   bool _lastSelectionMode = false;
@@ -58,7 +59,12 @@ class _FilesScreenState extends State<FilesScreen> {
     _lastFilesRev = widget.appState.filesRevision;
     widget.appState.addListener(_onAuthChanged);
     if (widget.appState.isLoggedIn) {
-      _refresh();
+      final cached = widget.appState.cache
+          .getFsEntries(widget.appState.api.baseUrl, _currentPath);
+      if (cached != null) {
+        _entries = cached;
+      }
+      _refresh(silent: cached != null);
     }
   }
 
@@ -107,47 +113,62 @@ class _FilesScreenState extends State<FilesScreen> {
     }
 
     if (userChanged || baseChanged) {
+      final cached = widget.appState.cache
+          .getFsEntries(widget.appState.api.baseUrl, '');
       setState(() {
         _currentPath = '';
+        _entries = cached ?? [];
         _selected.clear();
       });
       _syncSelectionCallback();
-      _refresh();
+      _refresh(silent: cached != null);
     } else if (revChanged && !_loading) {
-      _refresh();
+      _refresh(silent: true);
     }
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool silent = false}) async {
     if (!widget.appState.isLoggedIn) return;
+    final seq = ++_refreshSeq;
+    final pathSnapshot = _currentPath;
+    final baseSnapshot = widget.appState.api.baseUrl;
     setState(() {
       _loading = true;
-      _error = null;
+      if (!silent) _error = null;
     });
     try {
-      final list = await widget.appState.api.listFs(_currentPath);
-      if (!mounted) return;
+      final list = await widget.appState.api.listFs(pathSnapshot);
+      if (!mounted || seq != _refreshSeq) return;
+      await widget.appState.cache.setFsEntries(baseSnapshot, pathSnapshot, list);
+      if (!mounted || seq != _refreshSeq) return;
       final names = list.map((e) => e.name).toSet();
       setState(() {
         _entries = list;
+        _error = null;
         _selected.removeWhere((s) => !names.contains(s));
       });
       _syncSelectionCallback();
     } catch (e) {
-      if (!mounted) return;
-      setState(() => _error = e.toString());
+      if (!mounted || seq != _refreshSeq) return;
+      if (!silent || _entries.isEmpty) {
+        setState(() => _error = e.toString());
+      }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && seq == _refreshSeq) setState(() => _loading = false);
     }
   }
 
   void _go(String path) {
+    final cached =
+        widget.appState.cache.getFsEntries(widget.appState.api.baseUrl, path);
     setState(() {
       _currentPath = path;
+      _entries = cached ?? [];
+      _error = null;
       _selected.clear();
     });
     _syncSelectionCallback();
-    _refresh();
+    _refresh(silent: cached != null);
   }
 
   void _toggleSelect(String name) {
@@ -1002,6 +1023,12 @@ class _FilesScreenState extends State<FilesScreen> {
                     ],
                   ),
                 ),
+                if (_loading && _entries.isNotEmpty)
+                  const LinearProgressIndicator(
+                    minHeight: 2,
+                    backgroundColor: Colors.transparent,
+                    valueColor: AlwaysStoppedAnimation(YukiColors.red),
+                  ),
                 Expanded(child: _buildBody(cardMode)),
               ],
             ),

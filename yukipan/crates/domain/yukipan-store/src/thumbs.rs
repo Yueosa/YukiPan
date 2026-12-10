@@ -3,12 +3,215 @@
 //! 生成是尽力而为: 解码失败 (坏图、avif — 未引 avif 解码器) 不阻塞挂图主流程,
 //! 仅 warn 日志, thumb 缺失时 API 回 thumb_url=null 由前端回退原图。
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use tokio::task::spawn_blocking;
 use tracing::warn;
 
 use crate::BlobStore;
+
+/// 图片文件静态元信息探测结果（像素宽高 + EXIF 拍摄时间）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageProbe {
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub taken_at: Option<DateTime<Utc>>,
+}
+
+/// 异步探测图片像素尺寸（仅读文件头）与 JPEG EXIF 拍摄时间；失败静默回 None，不阻塞主流程。
+pub async fn probe_image_meta(source: &Path) -> ImageProbe {
+    let path = source.to_path_buf();
+    spawn_blocking(move || probe_image_meta_sync(&path))
+        .await
+        .unwrap_or_default()
+}
+
+fn probe_image_meta_sync(source: &Path) -> ImageProbe {
+    let dims = image::io::Reader::open(source)
+        .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.into_dimensions().ok());
+    let (width, height) = match dims {
+        Some((w, h)) if w > 0 && h > 0 => (
+            i32::try_from(w).ok(),
+            i32::try_from(h).ok(),
+        ),
+        _ => (None, None),
+    };
+    let taken_at = parse_jpeg_exif_datetime(source);
+    ImageProbe {
+        width,
+        height,
+        taken_at,
+    }
+}
+
+/// 轻量纯 Rust JPEG EXIF DateTimeOriginal (0x9003) / DateTime (0x0132) 解析器，
+/// 仅读取文件前部 APP1 段（最多 128KB），零三方依赖且支持 II/MM 端序与 OffsetTimeOriginal。
+fn parse_jpeg_exif_datetime(path: &Path) -> Option<DateTime<Utc>> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut soi = [0u8; 2];
+    f.read_exact(&mut soi).ok()?;
+    if soi != [0xFF, 0xD8] {
+        return None;
+    }
+
+    // 扫描 JPEG 段直到 SOS (0xDA) 或 APP1 (0xE1)
+    for _ in 0..64 {
+        let mut marker = [0u8; 2];
+        if f.read_exact(&mut marker).is_err() {
+            return None;
+        }
+        while marker[0] == 0xFF && marker[1] == 0xFF {
+            marker[0] = marker[1];
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b).ok()?;
+            marker[1] = b[0];
+        }
+        if marker[0] != 0xFF {
+            return None;
+        }
+        let code = marker[1];
+        if code == 0xDA || code == 0xD9 {
+            return None;
+        }
+        let mut len_bytes = [0u8; 2];
+        f.read_exact(&mut len_bytes).ok()?;
+        let seg_len = u16::from_be_bytes(len_bytes) as usize;
+        if seg_len < 2 {
+            return None;
+        }
+        let payload_len = seg_len - 2;
+        if code == 0xE1 && payload_len >= 14 && payload_len <= 256 * 1024 {
+            let mut buf = vec![0u8; payload_len];
+            f.read_exact(&mut buf).ok()?;
+            if buf.starts_with(b"Exif\0\0") {
+                return parse_tiff_exif_datetime(&buf[6..]);
+            }
+        } else {
+            f.seek(SeekFrom::Current(payload_len as i64)).ok()?;
+        }
+    }
+    None
+}
+
+fn parse_tiff_exif_datetime(tiff: &[u8]) -> Option<DateTime<Utc>> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+        Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd0_off = read_u32(4)? as usize;
+
+    let read_ascii = |count: usize, val_field_off: usize| -> Option<String> {
+        if count == 0 || count > 64 {
+            return None;
+        }
+        let slice = if count <= 4 {
+            tiff.get(val_field_off..val_field_off + count)?
+        } else {
+            let ptr = read_u32(val_field_off)? as usize;
+            tiff.get(ptr..ptr + count)?
+        };
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        std::str::from_utf8(&slice[..end]).ok().map(|s| s.trim().to_string())
+    };
+
+    let mut exif_ifd_off: Option<usize> = None;
+    let mut ifd0_dt: Option<String> = None;
+
+    if let Some(count) = read_u16(ifd0_off) {
+        for i in 0..(count as usize).min(128) {
+            let entry = ifd0_off + 2 + i * 12;
+            let Some(tag) = read_u16(entry) else { break };
+            let Some(typ) = read_u16(entry + 2) else { break };
+            let Some(cnt) = read_u32(entry + 4) else { break };
+            match tag {
+                0x8769 if typ == 4 && cnt == 1 => {
+                    exif_ifd_off = read_u32(entry + 8).map(|v| v as usize);
+                }
+                0x0132 if typ == 2 => {
+                    ifd0_dt = read_ascii(cnt as usize, entry + 8);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut orig_dt: Option<String> = None;
+    let mut digit_dt: Option<String> = None;
+    let mut tz_offset: Option<String> = None;
+
+    if let Some(exif_off) = exif_ifd_off
+        && let Some(count) = read_u16(exif_off)
+    {
+        for i in 0..(count as usize).min(256) {
+            let entry = exif_off + 2 + i * 12;
+            let Some(tag) = read_u16(entry) else { break };
+            let Some(typ) = read_u16(entry + 2) else { break };
+            let Some(cnt) = read_u32(entry + 4) else { break };
+            if typ != 2 {
+                continue;
+            }
+            match tag {
+                0x9003 => orig_dt = read_ascii(cnt as usize, entry + 8),
+                0x9004 => digit_dt = read_ascii(cnt as usize, entry + 8),
+                0x9011 => tz_offset = read_ascii(cnt as usize, entry + 8),
+                _ => {}
+            }
+        }
+    }
+
+    let dt_str = orig_dt.or(digit_dt).or(ifd0_dt)?;
+    let naive = NaiveDateTime::parse_from_str(&dt_str, "%Y:%m:%d %H:%M:%S").ok()?;
+    if let Some(off_str) = tz_offset
+        && let Some(offset) = parse_exif_offset(&off_str)
+        && let Some(local) = naive.and_local_timezone(offset).single()
+    {
+        return Some(local.with_timezone(&Utc));
+    }
+    Some(naive.and_utc())
+}
+
+fn parse_exif_offset(s: &str) -> Option<FixedOffset> {
+    let s = s.trim();
+    if s == "Z" || s == "z" {
+        return FixedOffset::east_opt(0);
+    }
+    if s.len() != 6 {
+        return None;
+    }
+    let sign = match s.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    if s.as_bytes()[3] != b':' {
+        return None;
+    }
+    let h: i32 = s[1..3].parse().ok()?;
+    let m: i32 = s[4..6].parse().ok()?;
+    if h > 14 || m >= 60 {
+        return None;
+    }
+    FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+}
 
 /// 缩略图长边像素。
 pub const THUMB_MAX_EDGE: u32 = 640;
@@ -213,5 +416,52 @@ mod repro {
         println!("png bytes: {}, magic: {:?}", bytes.len(), &bytes[..8]);
         let decoded = image::load_from_memory(&bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (1000, 500));
+    }
+
+    #[tokio::test]
+    async fn probe_png_dimensions_and_exif_datetime() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let png = tmp.path().join("sample-noext");
+        let img = image::RgbImage::from_fn(320, 200, |_, _| image::Rgb([10, 20, 30]));
+        img.write_to(
+            &mut std::io::BufWriter::new(std::fs::File::create(&png).unwrap()),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let probe = super::probe_image_meta(&png).await;
+        assert_eq!(probe.width, Some(320));
+        assert_eq!(probe.height, Some(200));
+        assert_eq!(probe.taken_at, None);
+
+        // 构造极简小端 TIFF EXIF 载荷测试 DateTimeOriginal (0x9003) + OffsetTimeOriginal (+08:00)
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+        // IFD0: 1 entry (ExifIFDPointer at 8+2+12+4 = 26)
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        // ExifIFD at 26: 2 entries -> strings start at 26 + 2 + 24 + 4 = 56
+        let dt_bytes = b"2025:11:03 14:30:00\0"; // 20 bytes at 56
+        let tz_bytes = b"+08:00\0"; // 7 bytes at 76
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(dt_bytes.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&56u32.to_le_bytes());
+        tiff.extend_from_slice(&0x9011u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(tz_bytes.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&76u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(dt_bytes);
+        tiff.extend_from_slice(tz_bytes);
+
+        let dt = super::parse_tiff_exif_datetime(&tiff).unwrap();
+        assert_eq!(dt.to_rfc3339(), "2025-11-03T06:30:00+00:00");
     }
 }

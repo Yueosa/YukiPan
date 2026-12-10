@@ -1,9 +1,14 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 import 'api_client.dart';
+import 'cache_store.dart';
+import 'sse_client.dart';
 
 enum UploadTaskPhase { queued, hashing, uploading, done, error, skipped }
 
@@ -31,6 +36,28 @@ class UploadTask {
   });
 }
 
+class ConnectionDiagResult {
+  final bool serverConfigured;
+  final String baseUrl;
+  final HealthProbeResult health;
+  final bool sessionChecked;
+  final bool sessionValid;
+  final String? username;
+  final String? sessionMessage;
+  final SseStatus sseStatus;
+
+  const ConnectionDiagResult({
+    required this.serverConfigured,
+    required this.baseUrl,
+    required this.health,
+    required this.sessionChecked,
+    required this.sessionValid,
+    this.username,
+    this.sessionMessage,
+    required this.sseStatus,
+  });
+}
+
 class AppState extends ChangeNotifier {
   static const _kServerUrl = 'yukipan_server_url';
   static const _kSessionToken = 'yukipan_session_token';
@@ -46,6 +73,8 @@ class AppState extends ChangeNotifier {
   static const defaultServerUrl = '';
 
   late final YukiApiClient api;
+  final CacheStore cache = CacheStore();
+  late final SseClient sse;
   SharedPreferences? _prefs;
 
   bool initialized = false;
@@ -65,10 +94,13 @@ class AppState extends ChangeNotifier {
   String guestKeyNote = '';
   DateTime? guestExpiresAt;
 
-  // 跨 Tab 刷新版本号（解决 IndexedStack 下某 Tab 共享/上传后另一 Tab 数据陈旧）
+  // 跨 Tab 与 SSE 刷新版本号
   int guestRevision = 0;
   int photosRevision = 0;
   int filesRevision = 0;
+
+  // SSE 防抖合并器（避免批量上传时高频触发多次刷新）
+  final Map<String, Timer> _sseDebounce = {};
 
   // 独立上传队列通知器（避免上传进度每帧触发全量 4 个主 Tab 重建）
   final ValueNotifier<int> uploadTick = ValueNotifier<int>(0);
@@ -78,7 +110,15 @@ class AppState extends ChangeNotifier {
   AppState() {
     api = YukiApiClient(baseUrl: defaultServerUrl);
     api.onUnauthorized = _handleUnauthorized;
+    sse = SseClient(
+      getBaseUrl: () => api.baseUrl,
+      getHeaders: () => api.authHeaders,
+      onSync: _onSseSync,
+      onResync: _onSseResync,
+    );
   }
+
+  ValueListenable<SseStatus> get sseStatus => sse.status;
 
   /// 正式 Release APK 强制关闭后端直出模式，仅 Debug 调试环境允许开启。
   bool get directDownload => kDebugMode && _directDownload;
@@ -94,12 +134,17 @@ class AppState extends ChangeNotifier {
           t.phase == UploadTaskPhase.uploading)
       .length;
 
+  /// 非阻塞冷启动：立即从本地 SWR 缓存恢复用户、配额与配置并进入主界面，
+  /// 随后在后台异步复核会话、配额与访客密钥并建立 SSE 长连接。
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
+    cache.attachPrefs(_prefs!);
+
     final savedUrl = _prefs?.getString(_kServerUrl) ?? defaultServerUrl;
     final savedToken = _prefs?.getString(_kSessionToken);
     instantTry = _prefs?.getBool(_kInstantTry) ?? true;
-    _directDownload = kDebugMode ? (_prefs?.getBool(_kDirectDownload) ?? false) : false;
+    _directDownload =
+        kDebugMode ? (_prefs?.getBool(_kDirectDownload) ?? false) : false;
     filesCardMode = _prefs?.getBool(_kFilesCardMode) ?? false;
     albumsCardMode = _prefs?.getBool(_kAlbumsCardMode) ?? true;
     wallListMode = _prefs?.getBool(_kWallListMode) ?? false;
@@ -114,49 +159,177 @@ class AppState extends ChangeNotifier {
       directDownload: directDownload,
     );
 
-    // 启动恢复会话: 仅在已配置服务器且明确收到 401 时清本地 Token, 断网/临时抖动保留凭据
     if (api.hasBaseUrl && savedToken != null && savedToken.isNotEmpty) {
-      try {
-        user = await api.me();
-        await refreshQuota();
-      } on ApiException catch (e) {
-        if (e.status == 401) {
-          user = null;
-          await _prefs?.remove(_kSessionToken);
-          api.configure(clearToken: true);
-        }
-      } catch (_) {}
-    }
-
-    // 复核本地保存的访客密钥: 仅在已配置服务器且明确收到 403 时清空
-    if (api.hasBaseUrl && guestKey != null && guestKey!.isNotEmpty) {
-      try {
-        final (exp, note) = await api.verifyGuestKey(guestKey!);
-        guestExpiresAt = exp;
-        guestKeyNote = note;
-        await _prefs?.setString(_kGuestExpiresAt, exp.toIso8601String());
-        await _prefs?.setString(_kGuestKeyNote, note);
-      } on ApiException catch (e) {
-        if (e.status == 403) {
-          await clearGuestKey();
-        }
-      } catch (_) {}
+      user = cache.getUser(api.baseUrl);
+      quota = cache.getQuota(api.baseUrl);
     }
 
     initialized = true;
     notifyListeners();
+
+    if (api.hasBaseUrl) {
+      unawaited(_revalidateSessionInBackground(savedToken));
+      sse.connect();
+    }
+  }
+
+  Future<void> _revalidateSessionInBackground(String? savedToken) async {
+    final baseUrl = api.baseUrl;
+    if (baseUrl.isEmpty) return;
+
+    if (savedToken != null && savedToken.isNotEmpty) {
+      try {
+        final fresh = await api.me();
+        if (api.baseUrl != baseUrl) return;
+        final wasLoggedOut = user == null;
+        user = fresh;
+        await cache.setUser(baseUrl, fresh);
+        if (wasLoggedOut) {
+          filesRevision++;
+          guestRevision++;
+          photosRevision++;
+        }
+        notifyListeners();
+        await refreshQuota();
+      } on ApiException catch (e) {
+        if (e.status == 401 && api.baseUrl == baseUrl) {
+          user = null;
+          quota = null;
+          await _prefs?.remove(_kSessionToken);
+          await cache.clearPrivateData(baseUrl);
+          api.configure(clearToken: true);
+          sse.reconnect();
+          notifyListeners();
+        }
+      } catch (_) {}
+    }
+
+    if (api.hasBaseUrl && guestKey != null && guestKey!.isNotEmpty) {
+      try {
+        final (exp, note) = await api.verifyGuestKey(guestKey!);
+        if (api.baseUrl != baseUrl) return;
+        guestExpiresAt = exp;
+        guestKeyNote = note;
+        await _prefs?.setString(_kGuestExpiresAt, exp.toIso8601String());
+        await _prefs?.setString(_kGuestKeyNote, note);
+        notifyListeners();
+      } on ApiException catch (e) {
+        if (e.status == 403 && api.baseUrl == baseUrl) {
+          await clearGuestKey();
+        }
+      } catch (_) {}
+    }
+  }
+
+  void _onSseSync(String space, String action) {
+    _sseDebounce[space]?.cancel();
+    _sseDebounce[space] = Timer(const Duration(milliseconds: 250), () {
+      _sseDebounce.remove(space);
+      switch (space) {
+        case 'photos':
+          bumpPhotosRevision();
+        case 'files':
+          bumpFilesRevision();
+        case 'guest':
+          bumpGuestRevision();
+        case 'quota':
+          if (isLoggedIn) unawaited(refreshQuota());
+      }
+    });
+  }
+
+  void _onSseResync() {
+    bumpPhotosRevision();
+    if (isLoggedIn) {
+      bumpFilesRevision();
+      bumpGuestRevision();
+      unawaited(refreshQuota());
+    }
+  }
+
+  /// 应用前后台切换：后台主动暂停 SSE 省电，回前台自动恢复并静默同步。
+  void onAppLifecycleChanged(AppLifecycleState state) {
+    if (!api.hasBaseUrl) return;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      sse.pause();
+    } else if (state == AppLifecycleState.resumed) {
+      sse.resume();
+      _onSseResync();
+    }
+  }
+
+  /// 执行一键连接诊断与测速（/api/health RTT + /api/auth/me 会话校验 + SSE 状态）。
+  Future<ConnectionDiagResult> runConnectionDiagnostics() async {
+    if (!api.hasBaseUrl) {
+      return const ConnectionDiagResult(
+        serverConfigured: false,
+        baseUrl: '',
+        health: HealthProbeResult(ok: false, rttMs: 0, error: '尚未配置服务器地址'),
+        sessionChecked: false,
+        sessionValid: false,
+        sseStatus: SseStatus.disconnected,
+      );
+    }
+
+    final health = await api.probeHealth();
+    var sessionChecked = false;
+    var sessionValid = false;
+    String? username = user?.username;
+    String? sessionMsg;
+
+    if (health.ok) {
+      if (api.sessionToken != null && api.sessionToken!.isNotEmpty) {
+        sessionChecked = true;
+        try {
+          final fresh = await api.me();
+          user = fresh;
+          username = fresh.username;
+          sessionValid = true;
+          await cache.setUser(api.baseUrl, fresh);
+          notifyListeners();
+        } on ApiException catch (e) {
+          sessionValid = false;
+          sessionMsg = e.status == 401 ? '会话已过期，请重新登录' : e.message;
+        } catch (e) {
+          sessionValid = false;
+          sessionMsg = e.toString();
+        }
+      } else {
+        sessionMsg = '当前为未登录状态（可浏览公开图床与访客空间）';
+      }
+
+      if (sse.status.value == SseStatus.disconnected ||
+          sse.status.value == SseStatus.reconnecting) {
+        sse.reconnect();
+      }
+    }
+
+    return ConnectionDiagResult(
+      serverConfigured: true,
+      baseUrl: api.baseUrl,
+      health: health,
+      sessionChecked: sessionChecked,
+      sessionValid: sessionValid,
+      username: username,
+      sessionMessage: sessionMsg,
+      sseStatus: sse.status.value,
+    );
   }
 
   void _handleUnauthorized() {
     if (user == null) return;
+    final base = api.baseUrl;
     user = null;
     quota = null;
     _prefs?.remove(_kSessionToken);
+    unawaited(cache.clearPrivateData(base));
     api.configure(clearToken: true);
+    sse.reconnect();
     notifyListeners();
   }
 
-  /// 切换服务器地址时若域名变化，立即清理旧站会话与访客密钥防跨源泄漏。
+  /// 切换服务器地址时若域名变化，立即清理旧站会话、缓存与访客密钥防跨源泄漏。
   Future<void> setServerUrl(String url) async {
     final oldBase = api.baseUrl;
     api.configure(baseUrl: url);
@@ -166,8 +339,16 @@ class AppState extends ChangeNotifier {
       quota = null;
       quotaError = null;
       await _prefs?.remove(_kSessionToken);
+      if (oldBase.isNotEmpty) {
+        await cache.clearPrivateData(oldBase);
+      }
       api.configure(clearToken: true);
       await clearGuestKey();
+      if (api.hasBaseUrl) {
+        sse.connect();
+      } else {
+        sse.disconnect();
+      }
     }
     notifyListeners();
   }
@@ -229,19 +410,28 @@ class AppState extends ChangeNotifier {
     final (u, token) = await api.login(username, password);
     user = u;
     await _prefs?.setString(_kSessionToken, token);
+    await cache.setUser(api.baseUrl, u);
     guestRevision++;
     photosRevision++;
     filesRevision++;
+    sse.connect();
     await refreshQuota();
     notifyListeners();
   }
 
   Future<void> logout() async {
+    final base = api.baseUrl;
     await api.logout();
     user = null;
     quota = null;
     quotaError = null;
     await _prefs?.remove(_kSessionToken);
+    await cache.clearPrivateData(base);
+    if (api.hasBaseUrl) {
+      sse.reconnect();
+    } else {
+      sse.disconnect();
+    }
     notifyListeners();
   }
 
@@ -254,6 +444,7 @@ class AppState extends ChangeNotifier {
     try {
       quota = await api.getQuota();
       quotaError = null;
+      await cache.setQuota(api.baseUrl, quota);
       notifyListeners();
     } catch (e) {
       quotaError = e.toString();
@@ -261,7 +452,8 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> saveGuestKey(String code, DateTime expiresAt, {String note = ''}) async {
+  Future<void> saveGuestKey(String code, DateTime expiresAt,
+      {String note = ''}) async {
     guestKey = code;
     guestKeyNote = note;
     guestExpiresAt = expiresAt;
@@ -324,5 +516,16 @@ class AppState extends ChangeNotifier {
         t.phase == UploadTaskPhase.error ||
         t.phase == UploadTaskPhase.skipped);
     uploadTick.value++;
+  }
+
+  @override
+  void dispose() {
+    for (final t in _sseDebounce.values) {
+      t.cancel();
+    }
+    _sseDebounce.clear();
+    sse.dispose();
+    uploadTick.dispose();
+    super.dispose();
   }
 }

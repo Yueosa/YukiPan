@@ -94,6 +94,7 @@ mod db_tests {
             blobs: BlobStore::new(pool, tmp.path()),
             limiter: Limiter::degraded(),
             config: config.clone(),
+            events: crate::EventBus::new(),
         };
         let app = crate::router(state.clone());
 

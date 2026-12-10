@@ -14,9 +14,12 @@ mod thumbs;
 pub use blob::{BlobStore, IngestOutcome, PrivateRef};
 pub use guest::{GuestRef, finish_guest_ref_delete, sweep_expired_guests};
 pub use guest_key::{CODE_LEN, GuestKey, normalize_code};
-pub use image::{Album, AlbumSummary, ImageRef, TagSummary, normalize_tag_name};
+pub use image::{
+    Album, AlbumSummary, BatchImagePatch, ImageListFilter, ImageMetaPatch, ImageOrientation,
+    ImageRef, ImageSort, MonthBucket, TagSummary, normalize_tag_name, parse_month_range,
+};
 pub use quota::{Space, disk_free};
-pub use thumbs::THUMB_MAX_EDGE;
+pub use thumbs::{ImageProbe, THUMB_MAX_EDGE, probe_image_meta};
 
 /// 共享 SELECT 常量与过滤条件只拼编译期常量, 用户输入全部走绑定参数 (文档第 5 章),
 /// 人工审查无注入面, 用 AssertSqlSafe 向 sqlx 0.9 声明。

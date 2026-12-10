@@ -1,7 +1,7 @@
 name: yukipan_mobile
 description: "YukiPan 私人云盘移动端（公开图床 / 私有存储 / 访客空间）"
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
   sdk: ">=3.5.0 <4.0.0"

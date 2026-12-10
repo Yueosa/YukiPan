@@ -1,11 +1,85 @@
-// 登录态与全局提示 (轻量 reactive store, 不引状态库)
-import { reactive } from 'vue'
+// 登录态、SSE 多端实时同步与全局提示 (轻量 reactive store, 不引状态库)
+import { reactive, watch } from 'vue'
 import { api } from './api'
 
 export const auth = reactive({
   user: null,
   ready: false,
 })
+
+// SSE 实时同步 revision 计数器：各视图 watch 对应空间后静默刷新
+export const syncRev = reactive({
+  photos: 0,
+  files: 0,
+  guest: 0,
+  quota: 0,
+})
+
+export const sse = reactive({
+  status: 'idle', // 'idle' | 'connecting' | 'connected' | 'reconnecting'
+  authed: false,
+})
+
+let eventSource = null
+const pendingTimers = Object.create(null)
+
+function bumpSpace(space) {
+  if (!(space in syncRev)) return
+  if (pendingTimers[space]) return
+  pendingTimers[space] = setTimeout(() => {
+    delete pendingTimers[space]
+    syncRev[space] += 1
+  }, 250)
+}
+
+export function disconnectEvents() {
+  if (eventSource) {
+    eventSource.close()
+    eventSource = null
+  }
+  sse.status = 'idle'
+}
+
+export function connectEvents() {
+  if (typeof EventSource === 'undefined') return
+  disconnectEvents()
+  sse.status = 'connecting'
+  const es = new EventSource('/api/events')
+  eventSource = es
+
+  es.addEventListener('ready', (e) => {
+    sse.status = 'connected'
+    try {
+      const data = JSON.parse(e.data || '{}')
+      sse.authed = Boolean(data.authed)
+    } catch {
+      sse.authed = Boolean(auth.user)
+    }
+  })
+
+  es.addEventListener('sync', (e) => {
+    try {
+      const ev = JSON.parse(e.data || '{}')
+      if (ev.space) bumpSpace(ev.space)
+    } catch {
+      // 忽略畸形帧
+    }
+  })
+
+  es.addEventListener('resync', () => {
+    bumpSpace('photos')
+    if (auth.user) {
+      bumpSpace('files')
+      bumpSpace('guest')
+      bumpSpace('quota')
+    }
+  })
+
+  es.onerror = () => {
+    if (eventSource !== es) return
+    sse.status = 'reconnecting'
+  }
+}
 
 let initPromise = null
 
@@ -19,10 +93,19 @@ export function initAuth() {
       auth.user = null
     } finally {
       auth.ready = true
+      connectEvents()
     }
   })()
   return initPromise
 }
+
+// 登录/退出切换时重连 SSE，让流在公开与全空间事件之间自动升级/降级
+watch(
+  () => Boolean(auth.user),
+  () => {
+    if (auth.ready) connectEvents()
+  },
+)
 
 export async function logout() {
   try {

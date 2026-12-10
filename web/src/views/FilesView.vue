@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, fsFileUrl, fsThumbUrl } from '../api'
 import { xhrUpload } from '../upload'
@@ -13,7 +13,7 @@ import {
   formatExistingLocations,
   validateFolderName,
 } from '../folder'
-import { toast, absoluteUrl, copyText } from '../store'
+import { toast, absoluteUrl, copyText, syncRev } from '../store'
 import { fmtBytes, fmtTime, groupGuestCode, isImageName, isTextName, isVideoName, joinPath } from '../format'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
@@ -65,11 +65,13 @@ const crumbs = computed(() => {
   return segs.map((name, i) => ({ name, path: segs.slice(0, i + 1).join('/') }))
 })
 
-async function refresh() {
+async function refresh(silent = false) {
   const seq = ++refreshSeq
   const pathSnapshot = currentPath.value
-  loading.value = true
-  error.value = ''
+  if (!silent) {
+    loading.value = true
+    error.value = ''
+  }
   try {
     const list = await api.get('/api/fs/list', { path: pathSnapshot })
     if (seq !== refreshSeq) return
@@ -80,9 +82,9 @@ async function refresh() {
     }
   } catch (e) {
     if (seq !== refreshSeq) return
-    error.value = e.message
+    if (!silent) error.value = e.message
   } finally {
-    if (seq === refreshSeq) loading.value = false
+    if (seq === refreshSeq && !silent) loading.value = false
   }
 }
 
@@ -104,6 +106,9 @@ onMounted(() => {
   refresh()
   refreshQuota()
 })
+
+watch(() => syncRev.files, () => refresh(true))
+watch(() => syncRev.quota, () => refreshQuota())
 
 // ---------- 上传（文件 + 文件夹 + 拖拽 + 预检冲突弹窗） ----------
 const instantTry = ref(true)

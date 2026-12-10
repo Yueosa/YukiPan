@@ -127,6 +127,7 @@ pub async fn mkdir(
     } else {
         root.create_dir_strict(&path)?;
     }
+    state.events.emit("files", "mkdir");
     Ok(Json(Envelope::ok(())))
 }
 
@@ -147,6 +148,7 @@ pub async fn move_entry(
         .blobs
         .rename_private_refs(user.0.id, &from, &to)
         .await?;
+    state.events.emit("files", "move");
     Ok(Json(Envelope::ok(())))
 }
 
@@ -183,6 +185,8 @@ pub async fn delete(
             warn!("删除后清理 blob 失败 ({sha}): {e}");
         }
     }
+    state.events.emit("files", "delete");
+    state.events.emit("quota", "delete");
     Ok(Json(Envelope::ok(())))
 }
 
@@ -235,6 +239,9 @@ pub async fn upload(
     if resp.is_err() {
         // ingest 内部已清 tmp; 若失败发生在 ingest 之前 (配额闸), 这里补一刀。
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        state.events.emit("files", "upload");
+        state.events.emit("quota", "upload");
     }
     resp.map(|r| Json(Envelope::ok(r)))
 }
@@ -283,6 +290,8 @@ pub async fn instant(
         rollback_usage(&state, uid, actual).await;
         return Err(e.into());
     }
+    state.events.emit("files", "instant");
+    state.events.emit("quota", "instant");
     Ok(Json(Envelope::ok(UploadResp {
         path: logical.to_string(),
         size: actual,
@@ -677,6 +686,7 @@ mod db_tests {
             blobs: BlobStore::new(pool, &data_root),
             limiter: Limiter::degraded(),
             config,
+            events: crate::EventBus::new(),
         };
         let app = crate::router(state.clone());
         Fixture {

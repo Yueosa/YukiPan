@@ -187,6 +187,7 @@ pub async fn create_key(
     let ttl = parse_key_ttl(&req.ttl)?;
     let note = req.note.unwrap_or_default();
     let key = state.blobs.create_guest_key(ttl, &note).await?;
+    state.events.emit("guest", "key_create");
     Ok(Json(Envelope::ok(GuestKeyView {
         id: key.id,
         code: key.code,
@@ -239,6 +240,10 @@ pub async fn revoke_key(
         yukipan_store::finish_guest_ref_delete(&state.blobs, &state.store, &r).await;
         cleared += 1;
     }
+    state.events.emit("guest", "key_revoke");
+    if cleared > 0 {
+        state.events.emit("quota", "change");
+    }
     Ok(Json(Envelope::ok(ClearResp { cleared })))
 }
 
@@ -251,6 +256,7 @@ pub async fn rename_key(
     let note = req.note.trim();
     let key = state.blobs.rename_guest_key(req.id, note).await?;
     let files = state.blobs.list_guest_refs_by_key(key.id).await?;
+    state.events.emit("guest", "key_rename");
     Ok(Json(Envelope::ok(GuestKeyView {
         id: key.id,
         code: key.code,
@@ -419,6 +425,9 @@ pub async fn upload(
     .await;
     if resp.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        state.events.emit("guest", "upload");
+        state.events.emit("quota", "change");
     }
     resp.map(|r| Json(Envelope::ok(r)))
 }
@@ -450,6 +459,8 @@ pub async fn delete(
         return Err(ApiError::not_found("访客文件不存在"));
     };
     yukipan_store::finish_guest_ref_delete(&state.blobs, &state.store, &r).await;
+    state.events.emit("guest", "delete");
+    state.events.emit("quota", "change");
     Ok(Json(Envelope::ok(())))
 }
 
@@ -466,6 +477,10 @@ pub async fn clear(
         };
         yukipan_store::finish_guest_ref_delete(&state.blobs, &state.store, &r).await;
         cleared += 1;
+    }
+    if cleared > 0 {
+        state.events.emit("guest", "clear");
+        state.events.emit("quota", "change");
     }
     Ok(Json(Envelope::ok(ClearResp { cleared })))
 }
@@ -519,6 +534,7 @@ pub async fn bind_key(
     let Some(updated) = state.blobs.bind_guest_ref_key(req.id, key_id, expires_at).await? else {
         return Err(ApiError::not_found("访客文件不存在"));
     };
+    state.events.emit("guest", "bind_key");
     Ok(Json(Envelope::ok(guest_view(updated))))
 }
 
@@ -657,6 +673,8 @@ pub async fn admin_upload(
         expires_at,
     )
     .await?;
+    state.events.emit("guest", "upload");
+    state.events.emit("quota", "change");
     Ok(Json(Envelope::ok(GuestUploadResp {
         url: format!("{PUBLIC_URL_PREFIX}{}", r.public_name),
         orig_name: r.orig_name,
@@ -708,6 +726,8 @@ pub async fn share(
         ),
     };
     let r = hang_guest_ref(&state, name, &ext, &sha256, size, ip, uid, bind_id, expires_at).await?;
+    state.events.emit("guest", "share");
+    state.events.emit("quota", "change");
     Ok(Json(Envelope::ok(GuestUploadResp {
         url: format!("{PUBLIC_URL_PREFIX}{}", r.public_name),
         orig_name: r.orig_name,
@@ -923,6 +943,7 @@ pub(super) mod db_tests {
             blobs: BlobStore::new(pool.clone(), &data_root),
             limiter: Limiter::connect(&redis_url).await,
             config,
+            events: crate::EventBus::new(),
         };
         let app = crate::router(state.clone());
         Fixture {

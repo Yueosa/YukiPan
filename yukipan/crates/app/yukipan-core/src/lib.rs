@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use yukipan_api::AppState;
+use yukipan_api::{AppState, EventBus};
 use yukipan_config::{Config, ConfigError};
 use yukipan_db::DbError;
 use yukipan_limit::Limiter;
@@ -49,6 +49,7 @@ pub async fn run() -> Result<(), CoreError> {
         // Redis 连不上时 Limiter 内部降级为放行 (防风暴不做单点故障), 详见 yukipan-limit。
         limiter: Limiter::connect(&config.redis_url).await,
         config: config.clone(),
+        events: EventBus::new(),
     };
     spawn_guest_sweeper(state.clone());
     let app = yukipan_api::router(state);
@@ -72,7 +73,11 @@ fn spawn_guest_sweeper(state: AppState) {
         loop {
             interval.tick().await;
             match yukipan_store::sweep_expired_guests(&state.blobs, &state.store).await {
-                Ok(n) if n > 0 => info!("TTL 清扫: 清掉 {n} 条过期访客指向"),
+                Ok(n) if n > 0 => {
+                    info!("TTL 清扫: 清掉 {n} 条过期访客指向");
+                    state.events.emit("guest", "sweep");
+                    state.events.emit("quota", "sweep");
+                }
                 Ok(_) => {}
                 Err(e) => error!("TTL 清扫失败 (下轮重试): {e}"),
             }
@@ -97,23 +102,30 @@ fn ensure_data_root_layout(data_root: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// `yukipan thumbs rebuild`: 遍历图床指向, 缺缩略图的补生成 (存量图搬迁/上线前跑一次)。
+/// `yukipan thumbs rebuild`: 遍历图床指向, 补生成缺失缩略图并回填缺失的图片宽高与 EXIF 拍摄时间。
 pub async fn thumbs_rebuild() -> Result<(), CoreError> {
     let config = Config::load(config_path())?;
     let pool = yukipan_db::connect(&config.database_url).await?;
+    yukipan_db::migrate(&pool).await?;
     let store = Store::new(pool.clone());
     let blobs = BlobStore::new(pool, &config.data_root);
-    let refs = store.list_all_image_refs().await?;
+    let refs = store.list_all_image_refs_for_rebuild().await?;
     let total = refs.len();
-    let (mut generated, mut skipped, mut failed) = (0u64, 0u64, 0u64);
-    for (i, (public_name, sha256)) in refs.into_iter().enumerate() {
+    let (mut generated, mut skipped, mut failed, mut probed) = (0u64, 0u64, 0u64, 0u64);
+    for (i, (id, public_name, sha256, width, taken_at)) in refs.into_iter().enumerate() {
+        let blob_path = blobs.blob_file_path(&sha256);
+        if width.is_none() || taken_at.is_none() {
+            let p = yukipan_store::probe_image_meta(&blob_path).await;
+            if p.width.is_some() || p.taken_at.is_some() {
+                let _ = store.update_image_probe(id, p.width, p.height, p.taken_at).await;
+                probed += 1;
+            }
+        }
         if blobs.thumb_url(&public_name).is_some() {
             skipped += 1;
             continue;
         }
-        let ok = blobs
-            .generate_thumb(&blobs.blob_file_path(&sha256), &public_name)
-            .await;
+        let ok = blobs.generate_thumb(&blob_path, &public_name).await;
         if ok {
             generated += 1;
         } else {
@@ -121,7 +133,9 @@ pub async fn thumbs_rebuild() -> Result<(), CoreError> {
         }
         println!("[{}/{total}] {public_name}: {}", i + 1, if ok { "已生成" } else { "失败 (跳过)" });
     }
-    println!("缩略图重建完成: 共 {total}, 新生成 {generated}, 已存在跳过 {skipped}, 失败 {failed}");
+    println!(
+        "缩略图重建完成: 共 {total}, 新生成 {generated}, 已存在跳过 {skipped}, 失败 {failed}, 元数据回填 {probed}"
+    );
     Ok(())
 }
 

@@ -1,10 +1,13 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:yukipan_mobile/models/models.dart';
 import 'package:yukipan_mobile/services/api_client.dart';
 import 'package:yukipan_mobile/services/app_state.dart';
+import 'package:yukipan_mobile/services/cache_store.dart';
 import 'package:yukipan_mobile/services/format.dart';
+import 'package:yukipan_mobile/services/sse_client.dart';
 
 void main() {
   test('defaultServerUrl is empty for public release', () {
@@ -115,5 +118,93 @@ void main() {
     final text = formatExistingLocations(info);
     expect(text, contains('私有：photos/a.jpg'));
     expect(text, contains('图床：「风景」/a.jpg'));
+  });
+
+  test('ImageView parses rich metadata and falls back displayTitle cleanly', () {
+    final withTitle = ImageView.fromJson({
+      'id': 'img1',
+      'url': '/public/images/a.png',
+      'thumb_url': '/public/thumbs/a.webp',
+      'orig_name': 'IMG_001.png',
+      'title': '2025国际ACM比赛',
+      'description': '杭州赛区',
+      'taken_at': '2025-11-15T10:30:00Z',
+      'width': 1920,
+      'height': 1080,
+      'is_favorite': true,
+      'sha256': 'b' * 64,
+      'size': 2048,
+      'album_id': 'alb1',
+      'album_name': '比赛',
+      'tags': ['ACM', '获奖'],
+      'created_at': '2026-12-10T10:00:00Z',
+    });
+    expect(withTitle.displayTitle, '2025国际ACM比赛');
+    expect(withTitle.aspectRatio, closeTo(16 / 9, 0.001));
+    expect(withTitle.isFavorite, isTrue);
+    expect(withTitle.effectiveDate.year, 2025);
+
+    final withoutTitle = ImageView.fromJson({
+      'id': 'img2',
+      'url': '/public/images/b.png',
+      'thumb_url': null,
+      'orig_name': 'raw.png',
+      'sha256': 'c' * 64,
+      'size': 512,
+      'album_id': 'alb1',
+      'album_name': '比赛',
+      'tags': [],
+      'created_at': '2026-12-10T10:00:00Z',
+    });
+    expect(withoutTitle.displayTitle, 'raw.png');
+    expect(withoutTitle.isFavorite, isFalse);
+    expect(withoutTitle.aspectRatio, isNull);
+  });
+
+  test('SseFrameParser handles split chunks, CRLF, comments, and events', () {
+    final parser = SseFrameParser();
+    expect(parser.addChunk(':ping\r\n\r\nevent: ready\r\ndata: {"seq":'), isEmpty);
+    final frames = parser.addChunk(
+      '0,"authed":true}\r\n\r\nevent: sync\nid: 7\ndata: {"space":"photos","action":"upload"}\n\n',
+    );
+    expect(frames.length, 2);
+    expect(frames[0].event, 'ready');
+    expect(frames[0].data, '{"seq":0,"authed":true}');
+    expect(frames[1].event, 'sync');
+    expect(frames[1].id, '7');
+    expect(frames[1].data, '{"space":"photos","action":"upload"}');
+  });
+
+  test('CacheStore persists and clears server-scoped SWR data', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final cache = CacheStore()..attachPrefs(prefs);
+    const server = 'https://pan.example.com';
+
+    await cache.setAlbums(server, const [
+      AlbumView(
+        id: 'a1',
+        name: '风景',
+        isDefault: false,
+        imageCount: 3,
+        coverUrl: '/public/thumbs/1.webp',
+      ),
+    ]);
+    await cache.setFsEntries(server, 'docs', [
+      FsEntry(
+        name: 'readme.md',
+        isDir: false,
+        size: 120,
+        modified: DateTime.utc(2026, 12, 10),
+      ),
+    ]);
+
+    final freshCache = CacheStore()..attachPrefs(prefs);
+    expect(freshCache.getAlbums(server)?.single.name, '风景');
+    expect(freshCache.getFsEntries(server, 'docs')?.single.name, 'readme.md');
+
+    await freshCache.clearPrivateData(server);
+    expect(freshCache.getFsEntries(server, 'docs'), isNull);
+    expect(freshCache.getAlbums(server)?.length, 1);
   });
 }

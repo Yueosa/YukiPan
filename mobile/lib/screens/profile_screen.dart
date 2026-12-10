@@ -3,16 +3,25 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/app_state.dart';
 import '../services/format.dart';
+import '../services/sse_client.dart';
 import '../theme.dart';
 import '../widgets/upload_queue_sheet.dart';
 import 'login_screen.dart';
 import 'settings_screen.dart';
 
-/// 「我的」Tab：展示用户头像（站点 favicon）、账号状态、三空间配额、上传队列入口及专门的设置页入口。
+/// 「我的」Tab：展示用户头像（站点 favicon）、账号状态、三空间配额、上传队列入口与设置页入口；
+/// 右上角为「连接诊断 / 测速」按钮（带实时 SSE 状态指示灯），不再与列表设置入口重复。
 class ProfileScreen extends StatelessWidget {
   final AppState appState;
 
   const ProfileScreen({super.key, required this.appState});
+
+  void _openConnectionDiagnostics(BuildContext context) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => _ConnectionDiagnosticsDialog(appState: appState),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -27,13 +36,63 @@ class ProfileScreen extends StatelessWidget {
           appBar: AppBar(
             title: const Text('我的'),
             actions: [
-              YukiHeaderAction(
-                icon: Icons.settings_outlined,
-                tooltip: '设置',
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (ctx) => SettingsScreen(appState: appState),
+              ValueListenableBuilder<SseStatus>(
+                valueListenable: appState.sseStatus,
+                builder: (ctx, status, innerChild) {
+                  final Color dotColor;
+                  switch (status) {
+                    case SseStatus.connected:
+                      dotColor = const Color(0xFF2E8B57);
+                    case SseStatus.connecting:
+                    case SseStatus.reconnecting:
+                      dotColor = const Color(0xFFD99B1C);
+                    case SseStatus.disconnected:
+                      dotColor = appState.hasServerUrl
+                          ? YukiColors.red
+                          : YukiColors.muted;
+                  }
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Tooltip(
+                      message: '连接状态与测速',
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => _openConnectionDiagnostics(context),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: YukiColors.paperRaised,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: YukiColors.soft),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: BoxDecoration(
+                                  color: dotColor,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              const Icon(Icons.speed_rounded,
+                                  size: 16, color: YukiColors.ink),
+                              const SizedBox(width: 4),
+                              const Text(
+                                '测速',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: YukiColors.ink,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   );
                 },
@@ -57,7 +116,8 @@ class ProfileScreen extends StatelessWidget {
                           height: 54,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            border: Border.all(color: YukiColors.soft, width: 1.5),
+                            border:
+                                Border.all(color: YukiColors.soft, width: 1.5),
                           ),
                           child: ClipOval(
                             child: Image.asset(
@@ -115,7 +175,8 @@ class ProfileScreen extends StatelessWidget {
                             onPressed: () {
                               Navigator.of(context).push(
                                 MaterialPageRoute(
-                                  builder: (ctx) => LoginScreen(appState: appState),
+                                  builder: (ctx) =>
+                                      LoginScreen(appState: appState),
                                 ),
                               );
                             },
@@ -149,7 +210,8 @@ class ProfileScreen extends StatelessWidget {
                               const Spacer(),
                               IconButton(
                                 tooltip: '刷新配额',
-                                icon: const Icon(Icons.refresh_rounded, size: 18),
+                                icon:
+                                    const Icon(Icons.refresh_rounded, size: 18),
                                 onPressed: appState.refreshQuota,
                               ),
                             ],
@@ -240,7 +302,8 @@ class ProfileScreen extends StatelessWidget {
                                 const Icon(Icons.chevron_right_rounded),
                               ],
                             ),
-                            onTap: () => showUploadQueueSheet(context, appState),
+                            onTap: () =>
+                                showUploadQueueSheet(context, appState),
                           );
                         },
                       ),
@@ -253,7 +316,8 @@ class ProfileScreen extends StatelessWidget {
                         onTap: () {
                           Navigator.of(context).push(
                             MaterialPageRoute(
-                              builder: (ctx) => SettingsScreen(appState: appState),
+                              builder: (ctx) =>
+                                  SettingsScreen(appState: appState),
                             ),
                           );
                         },
@@ -262,7 +326,7 @@ class ProfileScreen extends StatelessWidget {
                       ListTile(
                         leading: const Icon(Icons.info_outline_rounded),
                         title: const Text('关于 YukiPan'),
-                        subtitle: const Text('YukiPan 私人云盘客户端 v0.1.0'),
+                        subtitle: const Text('YukiPan 私人云盘客户端 v0.2.0'),
                         trailing: const Icon(Icons.chevron_right_rounded),
                         onTap: () {
                           showDialog<void>(
@@ -282,14 +346,15 @@ class ProfileScreen extends StatelessWidget {
                                   ),
                                   const SizedBox(width: 10),
                                   const Text('YukiPan',
-                                      style: TextStyle(fontWeight: FontWeight.w800)),
+                                      style: TextStyle(
+                                          fontWeight: FontWeight.w800)),
                                 ],
                               ),
                               content: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  const Text('版本：0.1.0'),
+                                  const Text('版本：0.2.0'),
                                   const SizedBox(height: 6),
                                   Text(
                                     '服务器：${appState.hasServerUrl ? appState.api.baseUrl : '未配置'}',
@@ -301,7 +366,7 @@ class ProfileScreen extends StatelessWidget {
                                   ),
                                   const SizedBox(height: 8),
                                   const Text(
-                                    '私有文件柜 · 公开图床相册 · 访客命名密钥空间',
+                                    '私有文件柜 · 公开图床时间线与检索 · SSE 实时同步 · 访客命名密钥空间',
                                     style: TextStyle(
                                       fontSize: 12.5,
                                       color: YukiColors.muted,
@@ -327,6 +392,223 @@ class ProfileScreen extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _ConnectionDiagnosticsDialog extends StatefulWidget {
+  final AppState appState;
+
+  const _ConnectionDiagnosticsDialog({required this.appState});
+
+  @override
+  State<_ConnectionDiagnosticsDialog> createState() =>
+      _ConnectionDiagnosticsDialogState();
+}
+
+class _ConnectionDiagnosticsDialogState
+    extends State<_ConnectionDiagnosticsDialog> {
+  bool _testing = false;
+  ConnectionDiagResult? _result;
+
+  @override
+  void initState() {
+    super.initState();
+    _run();
+  }
+
+  Future<void> _run() async {
+    if (_testing) return;
+    setState(() => _testing = true);
+    final res = await widget.appState.runConnectionDiagnostics();
+    if (!mounted) return;
+    setState(() {
+      _result = res;
+      _testing = false;
+    });
+  }
+
+  String _sseLabel(SseStatus s) {
+    switch (s) {
+      case SseStatus.connected:
+        return '已连接（多端变更自动同步）';
+      case SseStatus.connecting:
+        return '正在建立长连接…';
+      case SseStatus.reconnecting:
+        return '断线重连中…';
+      case SseStatus.disconnected:
+        return '未连接';
+    }
+  }
+
+  Color _sseColor(SseStatus s) {
+    switch (s) {
+      case SseStatus.connected:
+        return const Color(0xFF2E8B57);
+      case SseStatus.connecting:
+      case SseStatus.reconnecting:
+        return const Color(0xFFD99B1C);
+      case SseStatus.disconnected:
+        return YukiColors.red;
+    }
+  }
+
+  Color _rttColor(int ms) {
+    if (ms <= 120) return const Color(0xFF2E8B57);
+    if (ms <= 350) return const Color(0xFFD99B1C);
+    return YukiColors.red;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final res = _result;
+    return AlertDialog(
+      backgroundColor: YukiColors.paperRaised,
+      title: const Row(
+        children: [
+          Icon(Icons.speed_rounded, color: YukiColors.red, size: 21),
+          SizedBox(width: 8),
+          Text('连接诊断与测速',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+        ],
+      ),
+      content: SizedBox(
+        width: 340,
+        child: _testing && res == null
+            ? const Padding(
+                padding: EdgeInsets.symmetric(vertical: 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(
+                        strokeWidth: 2.5, color: YukiColors.red),
+                    SizedBox(height: 12),
+                    Text('正在探测服务器延迟与连接状态…',
+                        style: TextStyle(fontSize: 13, color: YukiColors.muted)),
+                  ],
+                ),
+              )
+            : res == null
+                ? const SizedBox.shrink()
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _DiagRow(
+                        label: '服务器',
+                        value: res.serverConfigured ? res.baseUrl : '尚未配置',
+                        mono: true,
+                      ),
+                      const Divider(height: 18),
+                      _DiagRow(
+                        label: '接口延迟',
+                        value: res.health.ok
+                            ? '${res.health.rttMs} ms（连通正常）'
+                            : (res.health.error ?? '无法连接'),
+                        valueColor: res.health.ok
+                            ? _rttColor(res.health.rttMs)
+                            : YukiColors.red,
+                        mono: res.health.ok,
+                      ),
+                      const SizedBox(height: 10),
+                      _DiagRow(
+                        label: '登录会话',
+                        value: !res.health.ok
+                            ? '待服务连通后检测'
+                            : res.sessionChecked
+                                ? (res.sessionValid
+                                    ? '有效（${res.username ?? ''}）'
+                                    : (res.sessionMessage ?? '已失效'))
+                                : (res.sessionMessage ?? '未登录'),
+                        valueColor: res.sessionChecked
+                            ? (res.sessionValid
+                                ? const Color(0xFF2E8B57)
+                                : YukiColors.red)
+                            : YukiColors.muted,
+                      ),
+                      const SizedBox(height: 10),
+                      ValueListenableBuilder<SseStatus>(
+                        valueListenable: widget.appState.sseStatus,
+                        builder: (ctx, sseNow, innerChild) => _DiagRow(
+                          label: '实时同步',
+                          value: _sseLabel(sseNow),
+                          valueColor: _sseColor(sseNow),
+                        ),
+                      ),
+                    ],
+                  ),
+      ),
+      actions: [
+        if (res != null && !res.serverConfigured)
+          TextButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (ctx) => SettingsScreen(appState: widget.appState),
+                ),
+              );
+            },
+            child: const Text('去配置服务器'),
+          ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
+        FilledButton.icon(
+          onPressed: _testing ? null : _run,
+          icon: _testing
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: YukiColors.paper),
+                )
+              : const Icon(Icons.refresh_rounded, size: 16),
+          label: const Text('重新测速'),
+        ),
+      ],
+    );
+  }
+}
+
+class _DiagRow extends StatelessWidget {
+  final String label;
+  final String value;
+  final Color? valueColor;
+  final bool mono;
+
+  const _DiagRow({
+    required this.label,
+    required this.value,
+    this.valueColor,
+    this.mono = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 68,
+          child: Text(
+            label,
+            style: const TextStyle(fontSize: 12.5, color: YukiColors.muted),
+          ),
+        ),
+        Expanded(
+          child: Text(
+            value,
+            style: TextStyle(
+              fontFamily: mono ? 'monospace' : null,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: valueColor ?? YukiColors.ink,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

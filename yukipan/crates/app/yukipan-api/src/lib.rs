@@ -3,6 +3,7 @@
 mod auth;
 pub mod blobs;
 mod error;
+pub mod events;
 pub mod fs;
 pub mod guest;
 pub mod images;
@@ -19,6 +20,7 @@ use yukipan_store::{BlobStore, Store};
 
 pub use auth::AuthUser;
 pub use error::ApiError;
+pub use events::{EventBus, SyncEvent};
 pub use wire::Envelope;
 
 /// 路由共享状态。
@@ -28,12 +30,14 @@ pub struct AppState {
     pub blobs: BlobStore,
     pub limiter: Limiter,
     pub config: Config,
+    pub events: EventBus,
 }
 
 /// 全量路由。当前: 探活 + 登录/登出/会话查询 + 私有存储 8 端点。
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/events", get(events::stream))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
@@ -56,6 +60,7 @@ pub fn router(state: AppState) -> Router {
         // 图床: 公开读
         .route("/api/albums", get(images::list_albums))
         .route("/api/images/list", get(images::list_images))
+        .route("/api/images/months", get(images::list_months))
         .route("/api/tags", get(images::list_tags))
         // 图床: 登录管理
         .route("/api/albums", post(images::create_album))
@@ -68,6 +73,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/images/instant", post(images::instant))
         .route("/api/images/delete", post(images::delete_image))
         .route("/api/images/tags", post(images::set_tags))
+        .route("/api/images/meta", post(images::update_meta))
+        .route("/api/images/batch-meta", post(images::batch_meta))
         .route("/api/images/share", post(images::share))
         .route("/api/images/share-dir", post(images::share_dir))
         .route("/api/images/share-batch", post(images::share_batch))
@@ -118,6 +125,7 @@ mod tests {
             blobs: BlobStore::new(pool, "/nonexistent-test-root"),
             limiter: Limiter::degraded(),
             config: Config::parse(r#"database_url = "postgres://x""#).unwrap(),
+            events: EventBus::new(),
         }
     }
 
@@ -251,6 +259,16 @@ mod tests {
                 "POST",
                 "/api/images/tags",
                 Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000","tags":[]}"#),
+            ),
+            (
+                "POST",
+                "/api/images/meta",
+                Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000","title":"x"}"#),
+            ),
+            (
+                "POST",
+                "/api/images/batch-meta",
+                Body::from(r#"{"ids":["00000000-0000-0000-0000-000000000000"]}"#),
             ),
             ("POST", "/api/images/share", Body::from(r#"{"path":"a.png"}"#)),
             ("POST", "/api/images/share-dir", Body::from(r#"{"path":"a"}"#)),

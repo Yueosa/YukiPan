@@ -124,39 +124,39 @@ class _GuestScreenState extends State<GuestScreen> {
       });
       _loadManageData(page: 1);
     } else if (revChanged) {
-      _loadManageData(page: _managePage);
+      _loadManageData(page: _managePage, silent: true);
       if (widget.appState.guestKey != null && widget.appState.guestKey!.isNotEmpty) {
-        _loadKeyFiles();
+        _loadKeyFiles(silent: true);
       }
     }
   }
 
-  Future<void> _loadManageData({int page = 1}) async {
+  Future<void> _loadManageData({int page = 1, bool silent = false}) async {
     if (!widget.appState.isLoggedIn) return;
     await Future.wait([
-      _loadKeys(),
-      _loadList(page),
+      _loadKeys(silent: silent),
+      _loadList(page, silent: silent),
     ]);
   }
 
-  Future<void> _loadKeys() async {
-    setState(() => _loadingKeys = true);
+  Future<void> _loadKeys({bool silent = false}) async {
+    if (!silent) setState(() => _loadingKeys = true);
     try {
       final list = await widget.appState.api.listGuestKeys();
       if (mounted) setState(() => _keys = list);
     } catch (e) {
-      if (mounted) {
+      if (mounted && !silent) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('加载密钥失败：$e')),
         );
       }
     } finally {
-      if (mounted) setState(() => _loadingKeys = false);
+      if (mounted && !silent) setState(() => _loadingKeys = false);
     }
   }
 
-  Future<void> _loadList(int page) async {
-    setState(() => _loadingList = true);
+  Future<void> _loadList(int page, {bool silent = false}) async {
+    if (!silent) setState(() => _loadingList = true);
     try {
       final data = await widget.appState.api.listGuestFiles(page: page, perPage: 20);
       if (!mounted) return;
@@ -166,20 +166,20 @@ class _GuestScreenState extends State<GuestScreen> {
         _managePage = data.page;
       });
     } catch (e) {
-      if (mounted) {
+      if (mounted && !silent) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('加载访客文件失败：$e')),
         );
       }
     } finally {
-      if (mounted) setState(() => _loadingList = false);
+      if (mounted && !silent) setState(() => _loadingList = false);
     }
   }
 
-  Future<void> _loadKeyFiles() async {
+  Future<void> _loadKeyFiles({bool silent = false}) async {
     final code = widget.appState.guestKey;
     if (code == null || code.isEmpty) return;
-    setState(() => _loadingKeyFiles = true);
+    if (!silent) setState(() => _loadingKeyFiles = true);
     try {
       final resp = await widget.appState.api.listGuestKeyFiles(code);
       if (!mounted) return;
@@ -199,7 +199,7 @@ class _GuestScreenState extends State<GuestScreen> {
       }
     } catch (_) {
     } finally {
-      if (mounted) setState(() => _loadingKeyFiles = false);
+      if (mounted && !silent) setState(() => _loadingKeyFiles = false);
     }
   }
 

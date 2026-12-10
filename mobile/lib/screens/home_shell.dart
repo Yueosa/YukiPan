@@ -23,24 +23,33 @@ class HomeShell extends StatefulWidget {
   State<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<HomeShell> {
+class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _tab = 0;
   bool _initialized = false;
-  bool _hideBottomBar = false;
+  bool _hideBottomBarForPhotos = false;
+  bool _hideBottomBarForFiles = false;
   List<LocalUploadItem>? _pendingShare;
   late final List<Widget> _pages;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initialized = widget.appState.initialized;
     _pages = [
-      PhotosScreen(appState: widget.appState),
+      PhotosScreen(
+        appState: widget.appState,
+        onSelectionModeChanged: (selecting) {
+          if (mounted && _hideBottomBarForPhotos != selecting) {
+            setState(() => _hideBottomBarForPhotos = selecting);
+          }
+        },
+      ),
       FilesScreen(
         appState: widget.appState,
         onSelectionModeChanged: (selecting) {
-          if (mounted && _hideBottomBar != selecting) {
-            setState(() => _hideBottomBar = selecting);
+          if (mounted && _hideBottomBarForFiles != selecting) {
+            setState(() => _hideBottomBarForFiles = selecting);
           }
         },
       ),
@@ -53,8 +62,14 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.appState.removeListener(_onStateChanged);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    widget.appState.onAppLifecycleChanged(state);
   }
 
   void _onStateChanged() {
@@ -132,7 +147,8 @@ class _HomeShellState extends State<HomeShell> {
         index: _tab,
         children: _pages,
       ),
-      bottomNavigationBar: (_hideBottomBar && _tab == 1)
+      bottomNavigationBar: ((_hideBottomBarForPhotos && _tab == 0) ||
+              (_hideBottomBarForFiles && _tab == 1))
           ? null
           : Container(
               decoration: const BoxDecoration(

@@ -126,6 +126,15 @@ pub async fn me(user: AuthUser) -> Json<Envelope<UserInfo>> {
     Json(Envelope::ok(user.0.into()))
 }
 
+/// 可选鉴权检查 (供 SSE `/api/events` 判定连接是否已登录，异常一律视作未登录)。
+pub async fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    let jar = CookieJar::from_headers(headers);
+    let Some(token) = extract_session_token(headers, &jar) else {
+        return false;
+    };
+    matches!(state.store.resolve_session(token).await, Ok(Some(_)))
+}
+
 /// 鉴权提取器: 无 cookie / Bearer 令牌非法 / 会话过期一律 401。
 pub struct AuthUser(pub User);
 
