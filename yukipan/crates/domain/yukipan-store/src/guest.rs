@@ -13,6 +13,13 @@ use uuid::Uuid;
 use crate::{BlobStore, Result, Space, Store, StoreError, sql_safe};
 use tracing::warn;
 
+/// 访客管理列表筛选条件。
+#[derive(Debug, Clone, Default)]
+pub struct GuestListFilter {
+    pub key_id: Option<Uuid>,
+    pub q: Option<String>,
+}
+
 /// 访客指向记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestRef {
@@ -133,19 +140,59 @@ impl BlobStore {
         Ok(r)
     }
 
-    /// 登录管理列表 (访客没有公开整仓列表), offset 分页, 新的在前。
+    /// 登录管理列表 (支持按密钥或关键词筛选), offset 分页, 新的在前。
     pub async fn list_guest_refs(&self, page: u32, per_page: u32) -> Result<(Vec<GuestRef>, u64)> {
-        let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM guest_refs")
-            .fetch_one(&self.pool)
-            .await?;
-        let rows = sqlx::query_as::<_, GuestRow>(sql_safe(format!(
-            "{GUEST_SELECT} ORDER BY g.created_at DESC, g.id DESC LIMIT $1 OFFSET $2"
+        self.list_guest_refs_filtered(&GuestListFilter::default(), page, per_page)
+            .await
+    }
+
+    pub async fn list_guest_refs_filtered(
+        &self,
+        filter: &GuestListFilter,
+        page: u32,
+        per_page: u32,
+    ) -> Result<(Vec<GuestRef>, u64)> {
+        let q_pat = filter
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+        const WHERE_SQL: &str = "
+            ($1::uuid IS NULL OR g.key_id = $1)
+            AND ($2::text IS NULL
+                 OR g.orig_name ILIKE $2 ESCAPE '\\'
+                 OR host(g.source_ip) ILIKE $2 ESCAPE '\\'
+                 OR COALESCE(k.note, '') ILIKE $2 ESCAPE '\\'
+                 OR COALESCE(k.code, '') ILIKE $2 ESCAPE '\\')";
+        let (total,): (i64,) = sqlx::query_as(sql_safe(format!(
+            "SELECT COUNT(*) FROM guest_refs g LEFT JOIN guest_keys k ON k.id = g.key_id WHERE {WHERE_SQL}"
         )))
+        .bind(filter.key_id)
+        .bind(&q_pat)
+        .fetch_one(&self.pool)
+        .await?;
+        let rows = sqlx::query_as::<_, GuestRow>(sql_safe(format!(
+            "{GUEST_SELECT} WHERE {WHERE_SQL} ORDER BY g.created_at DESC, g.id DESC LIMIT $3 OFFSET $4"
+        )))
+        .bind(filter.key_id)
+        .bind(&q_pat)
         .bind(i64::from(per_page))
         .bind(i64::from(page.saturating_sub(1)) * i64::from(per_page))
         .fetch_all(&self.pool)
         .await?;
         Ok((rows.into_iter().map(row_to_guest).collect(), total as u64))
+    }
+
+    /// 按 sha256 查全部有效访客指向（供私有存储文件属性反查已分享状态用）。
+    pub async fn find_guest_refs_by_sha256(&self, sha256: &str) -> Result<Vec<GuestRef>> {
+        let rows = sqlx::query_as::<_, GuestRow>(sql_safe(format!(
+            "{GUEST_SELECT} WHERE g.sha256 = $1 AND g.expires_at > now() ORDER BY g.created_at DESC"
+        )))
+        .bind(sha256)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_guest).collect())
     }
 
     /// 按 id 取访客指向 (没有返回 None)。

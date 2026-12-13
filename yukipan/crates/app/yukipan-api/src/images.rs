@@ -9,20 +9,23 @@ use std::collections::HashSet;
 use axum::Json;
 use axum::extract::{Multipart, Query, State};
 use axum::http::HeaderMap;
+use axum::response::Response;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use yukipan_fs::{DataRoot, LogicalPath};
 use yukipan_store::{
-    BatchImagePatch, ImageListFilter, ImageMetaPatch, ImageOrientation, ImageRef, ImageSort,
-    Space, normalize_tag_name, probe_image_meta,
+    AlbumDeleteMode, AlbumMetaPatch, AlbumSummary, BatchImagePatch, ImageListFilter,
+    ImageMetaPatch, ImageOrientation, ImageRef, ImageSort, Space, normalize_tag_name,
+    probe_image_meta,
 };
 
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
-use crate::util::{content_length, internal_io, multipart_err};
+use crate::util::{TempFileGuard, content_length, internal_io, multipart_err, sanitize_orig_name};
 use crate::wire::Envelope;
+use crate::zip_stream::{ZipEntrySpec, dedup_archive_path, stream_zip_response};
 use tracing::warn;
 
 /// 公开 url 前缀 (nginx 直出, 文档第 8 章)。
@@ -33,6 +36,9 @@ const PUBLIC_URL_PREFIX: &str = "/public/images/";
 pub struct AlbumView {
     pub id: Uuid,
     pub name: String,
+    pub description: String,
+    pub cover_image_id: Option<Uuid>,
+    pub sort_order: i32,
     pub is_default: bool,
     pub image_count: u64,
     pub cover_url: Option<String>,
@@ -121,8 +127,9 @@ pub struct UpdateMetaReq {
     id: Uuid,
     title: Option<String>,
     description: Option<String>,
-    /// 传 `""` 清空拍摄时间，传 RFC3339 字符串设置，不传不改。
+    /// 传 `""` 或 `clear_taken_at: true` 清空拍摄时间，传 RFC3339 / YYYY-MM-DD 字符串设置，不传不改。
     taken_at: Option<String>,
+    clear_taken_at: Option<bool>,
     is_favorite: Option<bool>,
     album_id: Option<Uuid>,
 }
@@ -133,12 +140,58 @@ pub struct BatchMetaReq {
     is_favorite: Option<bool>,
     album_id: Option<Uuid>,
     add_tags: Option<Vec<String>>,
+    remove_tags: Option<Vec<String>>,
     title_prefix: Option<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct BatchMetaResp {
     pub updated: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchDeleteReq {
+    ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct BatchDeleteResp {
+    pub deleted: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAlbumReq {
+    id: Uuid,
+    name: Option<String>,
+    description: Option<String>,
+    cover_image_id: Option<Uuid>,
+    clear_cover: Option<bool>,
+    sort_order: Option<i32>,
+    set_default: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteAlbumReq {
+    id: Uuid,
+    /// `"empty_only"` (默认) | `"move_to_album"` | `"delete_images"`。
+    mode: Option<String>,
+    target_album_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct DeleteAlbumResp {
+    pub deleted_images: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenameTagReq {
+    id: Uuid,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AlbumZipQuery {
+    album_id: Uuid,
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,7 +263,7 @@ pub struct ShareBatchResp {
     pub skipped_too_large: Vec<String>,
 }
 
-fn image_view(state: &AppState, i: ImageRef) -> ImageView {
+pub(crate) fn image_view(state: &AppState, i: ImageRef) -> ImageView {
     let thumb_url = state.blobs.thumb_url(&i.public_name);
     ImageView {
         id: i.id,
@@ -241,22 +294,33 @@ fn album_cover_url(state: &AppState, cover: Option<String>) -> Option<String> {
     })
 }
 
+fn album_view(state: &AppState, a: AlbumSummary) -> AlbumView {
+    AlbumView {
+        id: a.id,
+        name: a.name,
+        description: a.description,
+        cover_image_id: a.cover_image_id,
+        sort_order: a.sort_order,
+        is_default: a.is_default,
+        image_count: a.image_count,
+        cover_url: album_cover_url(state, a.cover),
+    }
+}
+
 /// `GET /api/albums` — 公开, 全部相册带图片数与缩略图封面 (无缩略图时回退原图)。
+/// 匿名访客隐藏空默认相册，已登录管理员仍可见全部相册以便上传或删除。
 pub async fn list_albums(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<Json<Envelope<Vec<AlbumView>>>, ApiError> {
+    let authed = crate::auth::is_authenticated(&state, &headers).await;
     let albums = state
         .store
         .list_albums()
         .await?
         .into_iter()
-        .map(|a| AlbumView {
-            id: a.id,
-            name: a.name,
-            is_default: a.is_default,
-            image_count: a.image_count,
-            cover_url: album_cover_url(&state, a.cover),
-        })
+        .filter(|a| authed || !(a.is_default && a.image_count == 0))
+        .map(|a| album_view(&state, a))
         .collect();
     Ok(Json(Envelope::ok(albums)))
 }
@@ -359,26 +423,196 @@ pub async fn create_album(
     if name.is_empty() {
         return Err(ApiError::bad_request("相册名不能为空"));
     }
+    if name.chars().count() > 100 {
+        return Err(ApiError::bad_request("相册名最多 100 个字符"));
+    }
     let a = state.store.create_album(user.0.id, name).await?;
     state.events.emit("photos", "album_create");
     Ok(Json(Envelope::ok(AlbumView {
         id: a.id,
         name: a.name,
+        description: a.description,
+        cover_image_id: a.cover_image_id,
+        sort_order: a.sort_order,
         is_default: a.is_default,
         image_count: 0,
         cover_url: None,
     })))
 }
 
-/// `POST /api/albums/delete` `{ id }` — 非空册或默认册拒绝。
+/// `POST /api/albums/update` — 编辑相册元数据（重命名、简介、自定义封面、排序、设为默认）。
+pub async fn update_album(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<UpdateAlbumReq>,
+) -> Result<Json<Envelope<AlbumView>>, ApiError> {
+    if let Some(ref n) = req.name {
+        let trimmed = n.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::bad_request("相册名不能为空"));
+        }
+        if trimmed.chars().count() > 100 {
+            return Err(ApiError::bad_request("相册名最多 100 个字符"));
+        }
+    }
+    if let Some(ref d) = req.description
+        && d.chars().count() > 1000
+    {
+        return Err(ApiError::bad_request("相册简介最多 1000 个字符"));
+    }
+    let cover_image_id = if req.clear_cover == Some(true) {
+        Some(None)
+    } else {
+        req.cover_image_id.map(Some)
+    };
+    let patch = AlbumMetaPatch {
+        name: req.name,
+        description: req.description,
+        cover_image_id,
+        sort_order: req.sort_order,
+        set_default: req.set_default,
+    };
+    let summary = state.store.update_album(user.0.id, req.id, &patch).await?;
+    state.events.emit("photos", "album_update");
+    Ok(Json(Envelope::ok(album_view(&state, summary))))
+}
+
+/// `POST /api/albums/delete` `{ id, mode?, target_album_id? }` —
+/// 允许删除空相册（含空默认相册）；非空相册可传 `mode: "move_to_album"` 或 `"delete_images"`。
 pub async fn delete_album(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<DeleteAlbumReq>,
+) -> Result<Json<Envelope<DeleteAlbumResp>>, ApiError> {
+    let uid = user.0.id;
+    let mode = match req.mode.as_deref() {
+        None | Some("") | Some("empty_only") => AlbumDeleteMode::EmptyOnly,
+        Some("move_to_album") => AlbumDeleteMode::MoveToAlbum(req.target_album_id),
+        Some("delete_images") => AlbumDeleteMode::DeleteImages,
+        Some(_) => return Err(ApiError::bad_request("不支持的相册删除模式")),
+    };
+    let removed = state
+        .store
+        .delete_album_with_mode(uid, req.id, mode)
+        .await?;
+    let deleted_images = removed.len() as u64;
+    if !removed.is_empty() {
+        cleanup_deleted_images(&state, uid, &removed).await;
+        state.events.emit("quota", "album_delete");
+    }
+    state.events.emit("photos", "album_delete");
+    Ok(Json(Envelope::ok(DeleteAlbumResp { deleted_images })))
+}
+
+/// `GET /api/albums/zip?album_id=` — 公开流式打包下载整本相册 ZIP（STORE 零内存缓冲）。
+pub async fn download_album_zip(
+    State(state): State<AppState>,
+    Query(q): Query<AlbumZipQuery>,
+) -> Result<Response, ApiError> {
+    let Some(album) = state.store.get_album_summary(q.album_id).await? else {
+        return Err(ApiError::not_found("相册不存在"));
+    };
+    let items = state.store.list_images_in_album_for_zip(q.album_id).await?;
+    if items.is_empty() {
+        return Err(ApiError::bad_request("该相册暂无图片可打包"));
+    }
+    let mut seen = HashSet::new();
+    let entries: Vec<ZipEntrySpec> = items
+        .into_iter()
+        .map(|(orig_name, sha256)| ZipEntrySpec {
+            archive_path: dedup_archive_path(&sanitize_orig_name(&orig_name), &mut seen),
+            disk_path: state.blobs.blob_file_path(&sha256),
+        })
+        .collect();
+    let zip_name = format!("{}.zip", sanitize_orig_name(&album.name));
+    Ok(stream_zip_response(&zip_name, entries))
+}
+
+/// `POST /api/images/batch-delete` `{ ids }` — 批量删除图片（单次原子删库 + 清理文件/缩略图/配额/blob + 1 次 SSE）。
+pub async fn batch_delete_images(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<BatchDeleteReq>,
+) -> Result<Json<Envelope<BatchDeleteResp>>, ApiError> {
+    if req.ids.is_empty() {
+        return Err(ApiError::bad_request("请至少选择一张图片"));
+    }
+    if req.ids.len() > 200 {
+        return Err(ApiError::bad_request("单次最多批量删除 200 张图片"));
+    }
+    let uid = user.0.id;
+    let removed = state.store.delete_images_batch(uid, &req.ids).await?;
+    let deleted = removed.len() as u64;
+    if !removed.is_empty() {
+        cleanup_deleted_images(&state, uid, &removed).await;
+        state.events.emit("photos", "batch_delete");
+        state.events.emit("quota", "batch_delete");
+    }
+    Ok(Json(Envelope::ok(BatchDeleteResp { deleted })))
+}
+
+/// `POST /api/tags/rename` `{ id, name }` — 重命名标签（与已有标签同名时自动合并）。
+pub async fn rename_tag(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<RenameTagReq>,
+) -> Result<Json<Envelope<TagView>>, ApiError> {
+    if normalize_tag_name(&req.name).is_empty() {
+        return Err(ApiError::bad_request("标签名不能为空白"));
+    }
+    if req.name.chars().count() > 64 {
+        return Err(ApiError::bad_request("标签名最多 64 个字符"));
+    }
+    let t = state.store.rename_tag(user.0.id, req.id, &req.name).await?;
+    state.events.emit("photos", "tag_rename");
+    Ok(Json(Envelope::ok(TagView {
+        id: t.id,
+        name: t.name,
+        count: t.count,
+    })))
+}
+
+/// `POST /api/tags/delete` `{ id }` — 删除标签（解除关联）。
+pub async fn delete_tag(
     user: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<IdReq>,
 ) -> Result<Json<Envelope<()>>, ApiError> {
-    state.store.delete_album(user.0.id, req.id).await?;
-    state.events.emit("photos", "album_delete");
+    let ok = state.store.delete_tag(user.0.id, req.id).await?;
+    if !ok {
+        return Err(ApiError::not_found("标签不存在"));
+    }
+    state.events.emit("photos", "tag_delete");
     Ok(Json(Envelope::ok(())))
+}
+
+/// 批量清理已删图片的公开文件、缩略图、配额账本与无引用 blob。
+async fn cleanup_deleted_images(state: &AppState, uid: Uuid, removed: &[ImageRef]) {
+    let mut total_size = 0u64;
+    let mut hashes: Vec<&str> = Vec::with_capacity(removed.len());
+    for image in removed {
+        let path = public_image_path(state, &image.public_name);
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!("删除公开图文件失败 ({}): {e}", image.public_name);
+        }
+        state.blobs.remove_thumb(&image.public_name);
+        total_size = total_size.saturating_add(image.size);
+        hashes.push(image.sha256.as_str());
+    }
+    if total_size > 0
+        && let Err(e) = state.store.usage_sub(uid, Space::Images, total_size).await
+    {
+        warn!("批量删图后减账失败 (账本可能漂移): {e}");
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    for sha in hashes {
+        if let Err(e) = state.blobs.delete_blob_if_unreferenced(sha).await {
+            warn!("批量删图后清理 blob 失败 ({sha}): {e}");
+        }
+    }
 }
 
 /// `POST /api/images/upload` — multipart `file` + 可选 `album_id` / `tags` (任意字段顺序)。
@@ -401,10 +635,14 @@ pub async fn upload(
     {
         return Err(ApiError::too_large("单文件超过大小上限"));
     }
+    // 落盘前先查磁盘红线，防磁盘将满时白白流式写满 tmp。
+    state
+        .blobs
+        .check_disk_reserve(state.config.quota.reserve)?;
 
     let tmp_dir = state.blobs.data_root().join("tmp");
     std::fs::create_dir_all(&tmp_dir).map_err(internal_io)?;
-    let tmp = tmp_dir.join(Uuid::new_v4().to_string());
+    let mut tmp_guard = TempFileGuard::new(tmp_dir.join(Uuid::new_v4().to_string()));
 
     let mut filename: Option<String> = None;
     let mut album_id: Option<Uuid> = None;
@@ -412,80 +650,78 @@ pub async fn upload(
     let mut title: Option<String> = None;
     let mut description: Option<String> = None;
 
-    let parse_res: Result<(), ApiError> = async {
-        while let Some(mut field) = mp.next_field().await.map_err(multipart_err)? {
-            match field.name() {
-                Some("file") => {
-                    let fname = field
-                        .file_name()
-                        .map(str::to_owned)
-                        .ok_or_else(|| ApiError::bad_request("file 字段缺少文件名"))?;
-                    let mut file = tokio::fs::File::create(&tmp).await.map_err(internal_io)?;
-                    let mut written = 0u64;
-                    while let Some(chunk) = field.chunk().await.map_err(multipart_err)? {
-                        written += chunk.len() as u64;
-                        if written > max_file {
-                            return Err(ApiError::too_large("单文件超过大小上限"));
-                        }
-                        file.write_all(&chunk).await.map_err(internal_io)?;
+    while let Some(mut field) = mp.next_field().await.map_err(multipart_err)? {
+        match field.name() {
+            Some("file") => {
+                let fname = field
+                    .file_name()
+                    .map(str::to_owned)
+                    .ok_or_else(|| ApiError::bad_request("file 字段缺少文件名"))?;
+                let mut file = tokio::fs::File::create(tmp_guard.path())
+                    .await
+                    .map_err(internal_io)?;
+                let mut written = 0u64;
+                while let Some(chunk) = field.chunk().await.map_err(multipart_err)? {
+                    written += chunk.len() as u64;
+                    if written > max_file {
+                        return Err(ApiError::too_large("单文件超过大小上限"));
                     }
-                    file.flush().await.map_err(internal_io)?;
-                    filename = Some(fname);
+                    file.write_all(&chunk).await.map_err(internal_io)?;
                 }
-                Some("album_id") => {
-                    let text = field.text().await.map_err(multipart_err)?;
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        album_id = Some(
-                            Uuid::parse_str(trimmed)
-                                .map_err(|_| ApiError::bad_request("album_id 不合法"))?,
-                        );
-                    }
-                }
-                Some("tags") => {
-                    let text = field.text().await.map_err(multipart_err)?;
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        tags = Some(
-                            serde_json::from_str(trimmed)
-                                .map_err(|_| ApiError::bad_request("tags 需为 JSON 数组字符串"))?,
-                        );
-                    }
-                }
-                Some("title") => {
-                    let text = field.text().await.map_err(multipart_err)?;
-                    title = Some(text);
-                }
-                Some("description") => {
-                    let text = field.text().await.map_err(multipart_err)?;
-                    description = Some(text);
-                }
-                _ => {}
+                file.flush().await.map_err(internal_io)?;
+                filename = Some(fname);
             }
+            Some("album_id") => {
+                let text = field.text().await.map_err(multipart_err)?;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    album_id = Some(
+                        Uuid::parse_str(trimmed)
+                            .map_err(|_| ApiError::bad_request("album_id 不合法"))?,
+                    );
+                }
+            }
+            Some("tags") => {
+                let text = field.text().await.map_err(multipart_err)?;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    tags = Some(
+                        serde_json::from_str(trimmed)
+                            .map_err(|_| ApiError::bad_request("tags 需为 JSON 数组字符串"))?,
+                    );
+                }
+            }
+            Some("title") => {
+                let text = field.text().await.map_err(multipart_err)?;
+                if text.chars().count() > 160 {
+                    return Err(ApiError::bad_request("标题最多 160 个字符"));
+                }
+                title = Some(text);
+            }
+            Some("description") => {
+                let text = field.text().await.map_err(multipart_err)?;
+                if text.chars().count() > 2000 {
+                    return Err(ApiError::bad_request("说明最多 2000 个字符"));
+                }
+                description = Some(text);
+            }
+            _ => {}
         }
-        Ok(())
-    }
-    .await;
-
-    if let Err(e) = parse_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
 
     let Some(filename) = filename else {
-        let _ = std::fs::remove_file(&tmp);
         return Err(ApiError::bad_request("multipart 缺少 file 字段"));
     };
-    let Some(ext) = image_ext(&filename) else {
-        let _ = std::fs::remove_file(&tmp);
+    let clean_name = sanitize_orig_name(&filename);
+    let Some(ext) = image_ext(&clean_name) else {
         return Err(ApiError::bad_request("不是允许的图片格式 (jpg/jpeg/png/gif/webp/avif)"));
     };
 
     let resp = finish_image_upload(
         &state,
         uid,
-        &tmp,
-        &filename,
+        tmp_guard.path(),
+        &clean_name,
         &ext,
         album_id,
         tags,
@@ -493,14 +729,11 @@ pub async fn upload(
         description.as_deref().unwrap_or(""),
         limit,
     )
-    .await;
-    if resp.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    } else {
-        state.events.emit("photos", "upload");
-        state.events.emit("quota", "upload");
-    }
-    resp.map(|r| Json(Envelope::ok(r)))
+    .await?;
+    tmp_guard.disarm();
+    state.events.emit("photos", "upload");
+    state.events.emit("quota", "upload");
+    Ok(Json(Envelope::ok(resp)))
 }
 
 /// `POST /api/images/instant` — 秒传 (文档第 6 章): 同册已有同 hash 回旧图;
@@ -515,9 +748,20 @@ pub async fn instant(
     if !is_sha256_hex(&sha) {
         return Err(ApiError::bad_request("sha256 不合法"));
     }
-    let Some(ext) = image_ext(&req.name) else {
+    let clean_name = sanitize_orig_name(&req.name);
+    let Some(ext) = image_ext(&clean_name) else {
         return Err(ApiError::bad_request("不是允许的图片格式 (jpg/jpeg/png/gif/webp/avif)"));
     };
+    if let Some(ref t) = req.title
+        && t.chars().count() > 160
+    {
+        return Err(ApiError::bad_request("标题最多 160 个字符"));
+    }
+    if let Some(ref d) = req.description
+        && d.chars().count() > 2000
+    {
+        return Err(ApiError::bad_request("说明最多 2000 个字符"));
+    }
     validate_tags(&req.tags)?;
     let album = resolve_album(&state, uid, req.album_id).await?;
 
@@ -549,7 +793,7 @@ pub async fn instant(
         &state,
         uid,
         album,
-        &req.name,
+        &clean_name,
         &ext,
         &sha,
         actual,
@@ -630,25 +874,29 @@ pub async fn update_meta(
     {
         return Err(ApiError::bad_request("说明最多 2000 个字符"));
     }
-    let taken_at = match req.taken_at.as_deref() {
-        None => None,
-        Some(raw) if raw.trim().is_empty() => Some(None),
-        Some(raw) => {
-            let parsed = DateTime::parse_from_rfc3339(raw.trim())
-                .map(|dt| dt.with_timezone(&Utc))
-                .or_else(|_| {
-                    chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S")
-                        .map(|n| n.and_utc())
-                })
-                .or_else(|_| {
-                    chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
-                        .ok()
-                        .and_then(|d| d.and_hms_opt(0, 0, 0))
-                        .map(|n| n.and_utc())
-                        .ok_or(())
-                })
-                .map_err(|_| ApiError::bad_request("拍摄时间格式不合法，请使用 YYYY-MM-DD 或 ISO8601"))?;
-            Some(Some(parsed))
+    let taken_at = if req.clear_taken_at == Some(true) {
+        Some(None)
+    } else {
+        match req.taken_at.as_deref() {
+            None => None,
+            Some(raw) if raw.trim().is_empty() => Some(None),
+            Some(raw) => {
+                let parsed = DateTime::parse_from_rfc3339(raw.trim())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .or_else(|_| {
+                        chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S")
+                            .map(|n| n.and_utc())
+                    })
+                    .or_else(|_| {
+                        chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
+                            .ok()
+                            .and_then(|d| d.and_hms_opt(0, 0, 0))
+                            .map(|n| n.and_utc())
+                            .ok_or(())
+                    })
+                    .map_err(|_| ApiError::bad_request("拍摄时间格式不合法，请使用 YYYY-MM-DD 或 ISO8601"))?;
+                Some(Some(parsed))
+            }
         }
     };
     let patch = ImageMetaPatch {
@@ -679,6 +927,7 @@ pub async fn batch_meta(
         return Err(ApiError::bad_request("单次最多批量编辑 200 张图片"));
     }
     validate_tags(&req.add_tags)?;
+    validate_tags(&req.remove_tags)?;
     if let Some(ref p) = req.title_prefix
         && p.chars().count() > 80
     {
@@ -688,6 +937,7 @@ pub async fn batch_meta(
         is_favorite: req.is_favorite,
         album_id: req.album_id,
         add_tags: req.add_tags,
+        remove_tags: req.remove_tags,
         title_prefix: req.title_prefix,
     };
     let updated = state
@@ -939,13 +1189,7 @@ async fn share_paths_impl(
         .await?
         .ok_or_else(|| ApiError::not_found("相册不存在"))?;
     Ok(ShareBatchResp {
-        album: AlbumView {
-            id: summary.id,
-            name: summary.name,
-            is_default: summary.is_default,
-            image_count: summary.image_count,
-            cover_url: album_cover_url(state, summary.cover),
-        },
+        album: album_view(state, summary),
         album_created,
         shared,
         deduped,
@@ -1030,7 +1274,7 @@ async fn finish_image_upload(
 
 /// 挂一张图上墙: 探测宽高与 EXIF → 记账 → 公开 hardlink → 插指向, 步步带反向回滚。
 #[allow(clippy::too_many_arguments)]
-async fn hang_image(
+pub(crate) async fn hang_image(
     state: &AppState,
     uid: Uuid,
     album_id: Uuid,
@@ -1042,10 +1286,10 @@ async fn hang_image(
     description: &str,
 ) -> Result<ImageRef, ApiError> {
     let limit = state.config.quota.images_limit;
-    state
-        .store
-        .usage_add(uid, Space::Images, size, limit)
-        .await?;
+    if let Err(e) = state.store.usage_add(uid, Space::Images, size, limit).await {
+        rollback_blob(state, sha256).await;
+        return Err(e.into());
+    }
     let blob_path = state.blobs.blob_file_path(sha256);
     let probe = probe_image_meta(&blob_path).await;
     // 公开名 server 生成: <uuid>.<ext>, 用户输入不进公开文件名。
@@ -1123,7 +1367,7 @@ async fn apply_tags_or_rollback(
 }
 
 /// 相册入参解析: 给了就校验归属, 没给懒建默认册。
-async fn resolve_album(state: &AppState, uid: Uuid, album_id: Option<Uuid>) -> Result<Uuid, ApiError> {
+pub(crate) async fn resolve_album(state: &AppState, uid: Uuid, album_id: Option<Uuid>) -> Result<Uuid, ApiError> {
     match album_id {
         Some(id) => {
             if state.store.album_owned(uid, id).await? {
@@ -1146,7 +1390,7 @@ fn public_image_path(state: &AppState, public_name: &str) -> std::path::PathBuf 
 
 /// 扩展名白名单判定 (文档第 6 章): 按原名后缀小写归一。
 /// html/svg 不在白名单, 天然被挡 (文档第 5 章)。
-fn image_ext(name: &str) -> Option<String> {
+pub(crate) fn image_ext(name: &str) -> Option<String> {
     let ext = name.rsplit('.').next()?.to_ascii_lowercase();
     if name.rfind('.') == Some(0) || !name.contains('.') {
         return None; // 无扩展名或纯点文件 (.png 这种没名字的)
@@ -1524,9 +1768,9 @@ mod db_tests {
         // 账本: C1 两条图床指向 + C2 一条 = 2*l1 + l2
         assert_eq!(f.state.store.usage_get(u1, Space::Images).await.unwrap(), 2 * l1 + l2);
 
-        // 默认册删除 → 400; 非空册 (风景有 instant 图) → 409
+        // 非空默认册 / 非空相册默认模式删除 → 409
         let (st, _) = post_json(&f.app, "/api/albums/delete", Some(&c1), json!({"id": default_album_id})).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(st, StatusCode::CONFLICT);
         let (st, _) = post_json(&f.app, "/api/albums/delete", Some(&c1), json!({"id": album_scenery})).await;
         assert_eq!(st, StatusCode::CONFLICT);
 
@@ -1728,5 +1972,114 @@ mod db_tests {
             assert!(item["title"].as_str().unwrap().starts_with("[精选] "));
             assert!(item["tags"].as_array().unwrap().iter().any(|t| t == "2025归档"));
         }
+
+        // clear_taken_at: true 兼容契约测试
+        let (st, v) = post_json(
+            &f.app,
+            "/api/images/meta",
+            Some(&c),
+            json!({ "id": id1, "clear_taken_at": true }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["taken_at"], Value::Null);
+
+        // remove_tags + 标签重命名/删除 + 孤儿标签清理 (用本 run 唯一标签名避免被历史 devdb 行干扰)
+        let rm_tag = format!("临时归档-{tag}");
+        let rn_tag = format!("旧标签-{tag}");
+        let rn_new = format!("新标签-{tag}");
+        let (st, v) = post_json(
+            &f.app,
+            "/api/images/batch-meta",
+            Some(&c),
+            json!({ "ids": [id1, id2], "add_tags": [&rm_tag, &rn_tag] }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (st, v) = post_json(
+            &f.app,
+            "/api/images/batch-meta",
+            Some(&c),
+            json!({ "ids": [id1, id2], "remove_tags": [&rm_tag] }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let resp = call(&f.app, "GET", "/api/tags", None, None, Body::empty()).await;
+        let v = json_body(resp).await;
+        let tags_arr = v["data"].as_array().unwrap();
+        assert!(!tags_arr.iter().any(|t| t["name"] == rm_tag));
+        let rn_obj = tags_arr.iter().find(|t| t["name"] == rn_tag).unwrap();
+        let rn_id = rn_obj["id"].as_str().unwrap().to_string();
+        let (st, v) = post_json(
+            &f.app,
+            "/api/tags/rename",
+            Some(&c),
+            json!({ "id": rn_id, "name": &rn_new }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["name"], rn_new);
+
+        // 相册元数据编辑（改名/简介/自定义封面/排序/设为默认）+ 整本相册 ZIP 下载
+        let (st, v) = post_json(
+            &f.app,
+            "/api/albums/update",
+            Some(&c),
+            json!({
+                "id": album_b,
+                "name": "2025 精选归档",
+                "description": "全年竞赛与生活合集",
+                "cover_image_id": id2,
+                "sort_order": 50,
+                "set_default": true,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["name"], "2025 精选归档");
+        assert_eq!(v["data"]["description"], "全年竞赛与生活合集");
+        assert_eq!(v["data"]["cover_image_id"], id2);
+        assert_eq!(v["data"]["sort_order"], 50);
+        assert_eq!(v["data"]["is_default"], true);
+
+        let resp = call(
+            &f.app,
+            "GET",
+            &format!("/api/albums/zip?album_id={album_b}"),
+            None,
+            None,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let zip_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
+
+        // 空默认相册允许删除 + 批量删图 + 非空相册迁移/级联删除
+        let (st, v) = post_json(&f.app, "/api/images/batch-delete", Some(&c), json!({ "ids": [id1, id2] })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["deleted"], 2);
+        // 如今 album_b 是空默认相册，允许直接删除！
+        let (st, _) = post_json(&f.app, "/api/albums/delete", Some(&c), json!({ "id": album_b })).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 健康检查 200 OK
+        let resp = call(&f.app, "GET", "/api/health", None, None, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["db"], true);
+
+        // 账号改密与多设备会话管理
+        let (st, v) = post_json(&f.app, "/api/auth/password", Some(&c), json!({
+            "old_password": "pw",
+            "new_password": "newpw123",
+            "revoke_others": true,
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let resp = call(&f.app, "GET", "/api/auth/sessions", Some(&c), None, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert!(v["data"].as_array().unwrap().iter().any(|s| s["is_current"] == true));
     }
 }

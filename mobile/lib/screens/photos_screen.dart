@@ -5,11 +5,10 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
 import '../services/app_state.dart';
+import '../services/download_service.dart';
 import '../services/format.dart';
 import '../services/upload_planner.dart';
 import '../theme.dart';
@@ -566,11 +565,37 @@ class _PhotosScreenState extends State<PhotosScreen> {
                             ],
                             if (_tags.isNotEmpty) ...[
                               const SizedBox(height: 14),
-                              const Text('标签（支持多选交集）',
-                                  style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                      color: YukiColors.muted)),
+                              Row(
+                                children: [
+                                  const Text('标签（支持多选交集）',
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: YukiColors.muted)),
+                                  const Spacer(),
+                                  if (widget.appState.isLoggedIn)
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6),
+                                      ),
+                                      onPressed: () async {
+                                        await _openManageTagsDialog();
+                                        setSheet(() {
+                                          final existing =
+                                              _tags.map((e) => e.name).toSet();
+                                          tags.removeWhere(
+                                              (t) => !existing.contains(t));
+                                        });
+                                      },
+                                      icon: const Icon(Icons.edit_outlined,
+                                          size: 14),
+                                      label: const Text('管理标签',
+                                          style: TextStyle(fontSize: 12)),
+                                    ),
+                                ],
+                              ),
                               const SizedBox(height: 8),
                               TextField(
                                 controller: tagSearchCtrl,
@@ -636,7 +661,180 @@ class _PhotosScreenState extends State<PhotosScreen> {
     if (_showWall) _resetWall();
   }
 
+  Future<void> _openManageTagsDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (innerCtx, setDlg) => AlertDialog(
+          backgroundColor: YukiColors.paperRaised,
+          title: const Text('管理标签',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+          content: SizedBox(
+            width: double.maxFinite,
+            height: 360,
+            child: _tags.isEmpty
+                ? const Center(
+                    child: Text('暂无标签',
+                        style: TextStyle(color: YukiColors.muted)),
+                  )
+                : ListView.separated(
+                    itemCount: _tags.length,
+                    separatorBuilder: (c, idx) => const Divider(height: 1),
+                    itemBuilder: (c, i) {
+                      final t = _tags[i];
+                      return ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('#${t.name}',
+                            style: const TextStyle(fontWeight: FontWeight.w600)),
+                        subtitle: Text('${t.count} 张图片',
+                            style: const TextStyle(
+                                fontFamily: 'monospace', fontSize: 11)),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: '重命名',
+                              icon: const Icon(Icons.edit_outlined, size: 18),
+                              onPressed: () async {
+                                final ctrl =
+                                    TextEditingController(text: t.name);
+                                final ok = await showDialog<bool>(
+                                  context: innerCtx,
+                                  builder: (rCtx) => AlertDialog(
+                                    backgroundColor: YukiColors.paperRaised,
+                                    title: const Text('重命名标签'),
+                                    content: TextField(
+                                      controller: ctrl,
+                                      autofocus: true,
+                                      decoration: const InputDecoration(
+                                        hintText: '输入新标签名（同名将自动合并）',
+                                      ),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.of(rCtx).pop(false),
+                                        child: const Text('取消'),
+                                      ),
+                                      FilledButton(
+                                        onPressed: () =>
+                                            Navigator.of(rCtx).pop(true),
+                                        child: const Text('保存'),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                                final nextName = ctrl.text.trim();
+                                ctrl.dispose();
+                                if (ok != true ||
+                                    nextName.isEmpty ||
+                                    nextName == t.name) {
+                                  return;
+                                }
+                                try {
+                                  await widget.appState.api
+                                      .renameTag(t.id, nextName);
+                                  await _refreshMeta(silent: true);
+                                  if (_showWall) {
+                                    await _resetWall(silent: true);
+                                  }
+                                  if (innerCtx.mounted) setDlg(() {});
+                                } catch (e) {
+                                  if (mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(content: Text('重命名失败：$e')),
+                                    );
+                                  }
+                                }
+                              },
+                            ),
+                            IconButton(
+                              tooltip: '删除标签',
+                              icon: const Icon(Icons.delete_outline,
+                                  size: 18, color: YukiColors.red),
+                              onPressed: () async {
+                                final ok = await showDialog<bool>(
+                                  context: innerCtx,
+                                  builder: (dCtx) => AlertDialog(
+                                    backgroundColor: YukiColors.paperRaised,
+                                    title: const Text('删除标签'),
+                                    content: Text(
+                                        '确定删除标签 #${t.name} 吗？仅解除与图片的关联，不会删除图片。'),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.of(dCtx).pop(false),
+                                        child: const Text('取消'),
+                                      ),
+                                      FilledButton(
+                                        style: FilledButton.styleFrom(
+                                            backgroundColor: YukiColors.red),
+                                        onPressed: () =>
+                                            Navigator.of(dCtx).pop(true),
+                                        child: const Text('删除'),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                                if (ok != true) return;
+                                try {
+                                  await widget.appState.api.deleteTag(t.id);
+                                  _filterTags.remove(t.name);
+                                  await _refreshMeta(silent: true);
+                                  if (_showWall) {
+                                    await _resetWall(silent: true);
+                                  }
+                                  if (innerCtx.mounted) setDlg(() {});
+                                } catch (e) {
+                                  if (mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(content: Text('删除标签失败：$e')),
+                                    );
+                                  }
+                                }
+                              },
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('完成'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   // ---------- 批量编辑与删除 ----------
+
+  Future<void> _batchCopySelected({required bool markdown}) async {
+    final chosen = _images.where((e) => _selectedIds.contains(e.id)).toList();
+    if (chosen.isEmpty) return;
+    final lines = chosen.map((img) {
+      final full = widget.appState.api.absoluteUrl(img.url);
+      if (!markdown) return full;
+      final safeTitle = img.displayTitle.replaceAll(RegExp(r'[\[\]]'), '');
+      return '![$safeTitle]($full)';
+    }).join('\n');
+    await Clipboard.setData(ClipboardData(text: lines));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          markdown
+              ? '已复制 ${chosen.length} 条 Markdown 引用'
+              : '已复制 ${chosen.length} 条公开直链',
+        ),
+      ),
+    );
+  }
 
   Future<void> _batchFavorite(bool flag) async {
     if (_selectedIds.isEmpty || _batchBusy) return;
@@ -676,6 +874,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
     var albumId = '';
     var favMode = 'keep'; // 'keep' | 'yes' | 'no'
     final addTagsCtrl = TextEditingController();
+    final removeTagsCtrl = TextEditingController();
     final prefixCtrl = TextEditingController();
 
     final ok = await showDialog<bool>(
@@ -725,6 +924,14 @@ class _PhotosScreenState extends State<PhotosScreen> {
                 ),
                 const SizedBox(height: 12),
                 TextField(
+                  controller: removeTagsCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '移除标签（逗号分隔）',
+                    hintText: '待整理, 临时',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
                   controller: prefixCtrl,
                   decoration: const InputDecoration(
                     labelText: '添加标题前缀（留空不改）',
@@ -748,12 +955,19 @@ class _PhotosScreenState extends State<PhotosScreen> {
       ),
     );
     final rawTags = addTagsCtrl.text;
+    final rawRemoveTags = removeTagsCtrl.text;
     final prefix = prefixCtrl.text;
     addTagsCtrl.dispose();
+    removeTagsCtrl.dispose();
     prefixCtrl.dispose();
     if (ok != true || !mounted) return;
 
     final addTags = rawTags
+        .split(RegExp(r'[,，]'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final removeTags = rawRemoveTags
         .split(RegExp(r'[,，]'))
         .map((s) => s.trim())
         .where((s) => s.isNotEmpty)
@@ -766,6 +980,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
     if (albumId.isEmpty &&
         favVal == null &&
         addTags.isEmpty &&
+        removeTags.isEmpty &&
         prefix.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('请至少选择一项要批量修改的属性')),
@@ -780,6 +995,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
         albumId: albumId.isEmpty ? null : albumId,
         isFavorite: favVal,
         addTags: addTags.isEmpty ? null : addTags,
+        removeTags: removeTags.isEmpty ? null : removeTags,
         titlePrefix: prefix.trim().isEmpty ? null : prefix,
       );
       if (!mounted) return;
@@ -823,27 +1039,25 @@ class _PhotosScreenState extends State<PhotosScreen> {
     );
     if (ok != true || !mounted) return;
     setState(() => _batchBusy = true);
-    var done = 0;
-    var failed = 0;
-    for (final id in _selectedIds.toList()) {
-      try {
-        await widget.appState.api.deleteImage(id);
-        done++;
-      } catch (_) {
-        failed++;
-      }
+    try {
+      final deleted = await widget.appState.api
+          .batchDeleteImages(_selectedIds.toList());
+      if (!mounted) return;
+      _clearSelection();
+      widget.appState.refreshQuota();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已批量删除 $deleted 张图片')),
+      );
+      _refreshMeta(silent: true);
+      _resetWall(silent: true);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('批量删除失败：$e')),
+      );
+    } finally {
+      if (mounted) setState(() => _batchBusy = false);
     }
-    if (!mounted) return;
-    setState(() => _batchBusy = false);
-    _clearSelection();
-    widget.appState.refreshQuota();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(failed > 0 ? '已删除 $done 张，失败 $failed 张' : '已删除 $done 张图片'),
-      ),
-    );
-    _refreshMeta(silent: true);
-    _resetWall(silent: true);
   }
 
   // ---------- 相册管理 & 上传 ----------
@@ -918,34 +1132,320 @@ class _PhotosScreenState extends State<PhotosScreen> {
     );
   }
 
+  Future<void> _editAlbumDialog(AlbumView album) async {
+    final nameCtrl = TextEditingController(text: album.name);
+    final descCtrl = TextEditingController(text: album.description);
+    final sortCtrl = TextEditingController(text: '${album.sortOrder}');
+    var setDefault = album.isDefault;
+    var clearCover = false;
+    var saving = false;
+    String? inlineErr;
+
+    final updated = await showDialog<AlbumView>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (innerCtx, setDlg) => AlertDialog(
+          backgroundColor: YukiColors.paperRaised,
+          title: const Row(
+            children: [
+              Icon(Icons.edit_outlined, color: YukiColors.red, size: 20),
+              SizedBox(width: 8),
+              Text('编辑相册',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  decoration: InputDecoration(
+                    labelText: '相册名称',
+                    errorText: inlineErr,
+                  ),
+                  onChanged: (v) {
+                    if (inlineErr != null) setDlg(() => inlineErr = null);
+                  },
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: descCtrl,
+                  maxLines: 3,
+                  maxLength: 500,
+                  decoration: const InputDecoration(
+                    labelText: '相册简介（可空）',
+                    hintText: '介绍这本相册的主题或时间地点…',
+                  ),
+                ),
+                const SizedBox(height: 6),
+                TextField(
+                  controller: sortCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                      signed: true),
+                  decoration: const InputDecoration(
+                    labelText: '排序权重（整数，越小越靠前）',
+                    hintText: '0',
+                  ),
+                ),
+                const SizedBox(height: 6),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('设为默认相册'),
+                  subtitle: Text(
+                    album.isDefault ? '当前已是默认相册' : '未指定相册上传时将落入此相册',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  value: setDefault,
+                  activeTrackColor: YukiColors.red,
+                  onChanged: album.isDefault
+                      ? null
+                      : (v) => setDlg(() => setDefault = v),
+                ),
+                if (album.coverImageId != null)
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('恢复自动封面'),
+                    subtitle: const Text('清除自定义封面，改为显示最新一张图',
+                        style: TextStyle(fontSize: 12)),
+                    value: clearCover,
+                    activeTrackColor: YukiColors.red,
+                    onChanged: (v) => setDlg(() => clearCover = v),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.of(ctx).pop(null),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final name = nameCtrl.text.trim();
+                      final err = validateFolderName(name);
+                      if (err != null) {
+                        setDlg(() => inlineErr = err);
+                        return;
+                      }
+                      final sortOrder =
+                          int.tryParse(sortCtrl.text.trim()) ?? album.sortOrder;
+                      setDlg(() => saving = true);
+                      try {
+                        final res = await widget.appState.api.updateAlbum(
+                          id: album.id,
+                          name: name,
+                          description: descCtrl.text.trim(),
+                          clearCover: clearCover,
+                          sortOrder: sortOrder,
+                          setDefault: !album.isDefault && setDefault
+                              ? true
+                              : null,
+                        );
+                        if (ctx.mounted) Navigator.of(ctx).pop(res);
+                      } catch (e) {
+                        setDlg(() {
+                          saving = false;
+                          inlineErr = e.toString();
+                        });
+                      }
+                    },
+              child: Text(saving ? '保存中…' : '保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtrl.dispose();
+    descCtrl.dispose();
+    sortCtrl.dispose();
+    if (updated == null || !mounted) return;
+    if (_activeAlbum?.id == updated.id) {
+      setState(() => _activeAlbum = updated);
+    }
+    await _refreshMeta(silent: true);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已更新相册「${updated.name}」')),
+    );
+  }
+
+  Future<void> _downloadAlbumZip(AlbumView album) async {
+    try {
+      final saved = await DownloadService.downloadFile(
+        context: context,
+        api: widget.appState.api,
+        url: widget.appState.api.albumZipUrl(album.id),
+        filename: '${album.name}.zip',
+        saveToGallery: false,
+      );
+      if (!mounted || saved == null) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('相册打包已保存：$saved')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('打包下载失败：$e')),
+      );
+    }
+  }
+
   Future<void> _deleteAlbum(AlbumView album) async {
+    if (album.imageCount == 0) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: YukiColors.paperRaised,
+          title: const Text('删除空相册'),
+          content: Text(
+            album.isDefault
+                ? '确定删除空默认相册「${album.name}」吗？删除后系统会自动将其他相册（或下次上传时）设为默认相册。'
+                : '确定删除空相册「${album.name}」吗？',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: YukiColors.red),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('删除'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+      try {
+        await widget.appState.api.deleteAlbum(album.id);
+        if (!mounted) return;
+        if (_activeAlbum?.id == album.id) {
+          setState(() => _activeAlbum = null);
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('相册已删除')),
+        );
+        _refreshMeta(silent: true);
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('删除失败：$e')),
+        );
+      }
+      return;
+    }
+
+    // 非空相册：支持迁移图片到其他相册，或一并从图床移除
+    final otherAlbums = _albums.where((a) => a.id != album.id).toList();
+    var mode = otherAlbums.isNotEmpty ? 'move_to_album' : 'delete_images';
+    var targetAlbumId = otherAlbums.isNotEmpty ? otherAlbums.first.id : '';
+
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: YukiColors.paperRaised,
-        title: const Text('删除空相册'),
-        content: Text('确定删除相册「${album.name}」吗？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
+      builder: (ctx) => StatefulBuilder(
+        builder: (innerCtx, setDlg) => AlertDialog(
+          backgroundColor: YukiColors.paperRaised,
+          title: Text('删除相册「${album.name}」',
+              style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800)),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '该相册内还有 ${album.imageCount} 张图片，请选择处理方式：',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 10),
+                if (otherAlbums.isNotEmpty) ...[
+                  RadioListTile<String>(
+                    contentPadding: EdgeInsets.zero,
+                    value: 'move_to_album',
+                    groupValue: mode,
+                    activeColor: YukiColors.red,
+                    title: const Text('迁移图片到其他相册后再删'),
+                    subtitle: const Text('公开链接保持不变，最安全'),
+                    onChanged: (v) {
+                      if (v != null) setDlg(() => mode = v);
+                    },
+                  ),
+                  if (mode == 'move_to_album')
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: DropdownButtonFormField<String>(
+                        initialValue: targetAlbumId,
+                        decoration: const InputDecoration(labelText: '目标相册'),
+                        items: [
+                          for (final a in otherAlbums)
+                            DropdownMenuItem(
+                              value: a.id,
+                              child: Text(a.name,
+                                  overflow: TextOverflow.ellipsis),
+                            ),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) setDlg(() => targetAlbumId = v);
+                        },
+                      ),
+                    ),
+                ],
+                RadioListTile<String>(
+                  contentPadding: EdgeInsets.zero,
+                  value: 'delete_images',
+                  groupValue: mode,
+                  activeColor: YukiColors.red,
+                  title: const Text('连同相册内全部图片一起删除',
+                      style: TextStyle(color: YukiColors.red)),
+                  subtitle: const Text('公开链接会立即失效；私有存储文件不受影响'),
+                  onChanged: (v) {
+                    if (v != null) setDlg(() => mode = v);
+                  },
+                ),
+              ],
+            ),
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: YukiColors.red),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: YukiColors.red),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(mode == 'move_to_album' ? '迁移并删除' : '确认彻底删除'),
+            ),
+          ],
+        ),
       ),
     );
     if (ok != true || !mounted) return;
     try {
-      await widget.appState.api.deleteAlbum(album.id);
+      final delCount = await widget.appState.api.deleteAlbum(
+        album.id,
+        mode: mode,
+        targetAlbumId: mode == 'move_to_album' ? targetAlbumId : null,
+      );
       if (!mounted) return;
+      if (_activeAlbum?.id == album.id) {
+        setState(() => _activeAlbum = null);
+      }
+      if (mode == 'delete_images') {
+        widget.appState.refreshQuota();
+      }
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('相册已删除')),
+        SnackBar(
+          content: Text(
+            mode == 'move_to_album'
+                ? '已迁移图片并删除相册'
+                : '已删除相册及 $delCount 张图片',
+          ),
+        ),
       );
       _refreshMeta(silent: true);
+      if (_showWall) _resetWall(silent: true);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1057,6 +1557,9 @@ class _PhotosScreenState extends State<PhotosScreen> {
     final tagsCtrl = TextEditingController(
       text: _filterTags.join(', '),
     );
+    final singleTitleCtrl = TextEditingController();
+    final singleDescCtrl = TextEditingController();
+    final isSingle = picked.items.length == 1;
     final customAlbums = _albums.where((a) => !a.isDefault).toList();
     if (selectedAlbumId.isNotEmpty &&
         !customAlbums.any((a) => a.id == selectedAlbumId)) {
@@ -1149,6 +1652,29 @@ class _PhotosScreenState extends State<PhotosScreen> {
                     hintText: '风景, 旅行',
                   ),
                 ),
+                if (isSingle) ...[
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: singleTitleCtrl,
+                    maxLength: 160,
+                    decoration: const InputDecoration(
+                      labelText: '自定义标题（可空）',
+                      hintText: '例如：2025国际ACM比赛',
+                      counterText: '',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: singleDescCtrl,
+                    maxLines: 2,
+                    maxLength: 2000,
+                    decoration: const InputDecoration(
+                      labelText: '备注 / 描述（可空）',
+                      hintText: '记录拍摄背景或地点…',
+                      counterText: '',
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1181,8 +1707,12 @@ class _PhotosScreenState extends State<PhotosScreen> {
         .map((s) => s.trim())
         .where((s) => s.isNotEmpty)
         .toList();
+    final singleTitle = isSingle ? singleTitleCtrl.text.trim() : '';
+    final singleDesc = isSingle ? singleDescCtrl.text.trim() : '';
     newAlbumCtrl.dispose();
     tagsCtrl.dispose();
+    singleTitleCtrl.dispose();
+    singleDescCtrl.dispose();
 
     if (ok != true || !mounted) return;
     try {
@@ -1196,13 +1726,23 @@ class _PhotosScreenState extends State<PhotosScreen> {
             : null,
         newAlbumName: mode == 'new' ? newName : null,
         tags: tags,
+        title: singleTitle.isNotEmpty ? singleTitle : null,
+        description: singleDesc.isNotEmpty ? singleDesc : null,
       );
       if (!mounted || summary == null) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('传图完成：${summary.describe()}')),
+        SnackBar(
+          content: Text(summary.describe()),
+          action: summary.enqueued > 0
+              ? SnackBarAction(
+                  label: '查看队列',
+                  textColor: YukiColors.red,
+                  onPressed: () =>
+                      showUploadQueueSheet(context, widget.appState),
+                )
+              : null,
+        ),
       );
-      await _refreshMeta(silent: true);
-      if (_showWall) await _resetWall(silent: true);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1390,6 +1930,41 @@ class _PhotosScreenState extends State<PhotosScreen> {
                           if (_showWall) _resetWall(silent: true);
                         },
                       ),
+                      if (_activeAlbum != null &&
+                          (loggedIn || _total > 0 || _activeAlbum!.imageCount > 0))
+                        PopupMenuButton<String>(
+                          icon: const Icon(Icons.more_vert_rounded, size: 20),
+                          tooltip: '相册操作',
+                          onSelected: (v) {
+                            final alb = _activeAlbum;
+                            if (alb == null) return;
+                            if (v == 'edit') {
+                              _editAlbumDialog(alb);
+                            } else if (v == 'zip') {
+                              _downloadAlbumZip(alb);
+                            } else if (v == 'delete') {
+                              _deleteAlbum(alb);
+                            }
+                          },
+                          itemBuilder: (ctx) => [
+                            if (_total > 0 || _activeAlbum!.imageCount > 0)
+                              const PopupMenuItem(
+                                value: 'zip',
+                                child: Text('打包下载相册 ZIP'),
+                              ),
+                            if (loggedIn)
+                              const PopupMenuItem(
+                                value: 'edit',
+                                child: Text('编辑相册信息'),
+                              ),
+                            if (loggedIn)
+                              const PopupMenuItem(
+                                value: 'delete',
+                                child: Text('删除相册',
+                                    style: TextStyle(color: YukiColors.red)),
+                              ),
+                          ],
+                        ),
                       const SizedBox(width: 4),
                     ],
                   ),
@@ -1423,17 +1998,29 @@ class _PhotosScreenState extends State<PhotosScreen> {
                       ),
                       child: Row(
                         children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: _selectedIds.isEmpty || _batchBusy
-                                  ? null
-                                  : () => _batchFavorite(true),
-                              icon: const Icon(Icons.star_rounded,
-                                  size: 16, color: Color(0xFFD99B1C)),
-                              label: const Text('标星'),
-                            ),
+                          IconButton(
+                            tooltip: '批量复制直链',
+                            onPressed: _selectedIds.isEmpty || _batchBusy
+                                ? null
+                                : () => _batchCopySelected(markdown: false),
+                            icon: const Icon(Icons.link_rounded, size: 20),
                           ),
-                          const SizedBox(width: 8),
+                          IconButton(
+                            tooltip: '批量复制 Markdown',
+                            onPressed: _selectedIds.isEmpty || _batchBusy
+                                ? null
+                                : () => _batchCopySelected(markdown: true),
+                            icon: const Icon(Icons.code_rounded, size: 20),
+                          ),
+                          IconButton(
+                            tooltip: '批量标星',
+                            onPressed: _selectedIds.isEmpty || _batchBusy
+                                ? null
+                                : () => _batchFavorite(true),
+                            icon: const Icon(Icons.star_rounded,
+                                size: 20, color: Color(0xFFD99B1C)),
+                          ),
+                          const SizedBox(width: 4),
                           Expanded(
                             child: FilledButton.icon(
                               onPressed: _selectedIds.isEmpty || _batchBusy
@@ -1443,7 +2030,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
                               label: const Text('批量编辑'),
                             ),
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                           IconButton.filledTonal(
                             tooltip: '批量删除',
                             style: IconButton.styleFrom(
@@ -1495,6 +2082,25 @@ class _PhotosScreenState extends State<PhotosScreen> {
       ),
       child: Column(
         children: [
+          if (_activeAlbum != null &&
+              _activeAlbum!.description.trim().isNotEmpty) ...[
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: YukiColors.paperRaised,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: YukiColors.soft),
+              ),
+              child: Text(
+                _activeAlbum!.description.trim(),
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12.5, color: YukiColors.muted),
+              ),
+            ),
+          ],
           if (_activeAlbum == null) ...[
             Row(
               children: [
@@ -1889,6 +2495,18 @@ class _PhotosScreenState extends State<PhotosScreen> {
                                 ],
                               ],
                             ),
+                            if (a.description.trim().isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                a.description.trim(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: YukiColors.muted,
+                                ),
+                              ),
+                            ],
                             const SizedBox(height: 4),
                             Text(
                               '${a.imageCount} 张图片',
@@ -1901,12 +2519,32 @@ class _PhotosScreenState extends State<PhotosScreen> {
                           ],
                         ),
                       ),
-                      if (loggedIn && !a.isDefault && a.imageCount == 0)
-                        IconButton(
-                          icon: const Icon(Icons.delete_outline,
-                              size: 19, color: YukiColors.red),
-                          tooltip: '删除空相册',
-                          onPressed: () => _deleteAlbum(a),
+                      if (loggedIn)
+                        PopupMenuButton<String>(
+                          icon: const Icon(Icons.more_vert_rounded,
+                              size: 19, color: YukiColors.muted),
+                          tooltip: '相册操作',
+                          onSelected: (v) {
+                            if (v == 'edit') {
+                              _editAlbumDialog(a);
+                            } else if (v == 'zip') {
+                              _downloadAlbumZip(a);
+                            } else if (v == 'delete') {
+                              _deleteAlbum(a);
+                            }
+                          },
+                          itemBuilder: (mCtx) => [
+                            const PopupMenuItem(
+                                value: 'edit', child: Text('编辑相册')),
+                            if (a.imageCount > 0)
+                              const PopupMenuItem(
+                                  value: 'zip', child: Text('打包下载 ZIP')),
+                            const PopupMenuItem(
+                              value: 'delete',
+                              child: Text('删除相册',
+                                  style: TextStyle(color: YukiColors.red)),
+                            ),
+                          ],
                         )
                       else
                         const Icon(Icons.chevron_right_rounded,
@@ -1987,22 +2625,41 @@ class _PhotosScreenState extends State<PhotosScreen> {
                             ),
                           ),
                         ),
-                        if (loggedIn && !a.isDefault && a.imageCount == 0)
+                        if (loggedIn)
                           Positioned(
                             top: 6,
                             right: 6,
                             child: Material(
                               color:
-                                  YukiColors.paperRaised.withValues(alpha: 0.9),
+                                  YukiColors.paperRaised.withValues(alpha: 0.92),
                               shape: const CircleBorder(),
-                              child: InkWell(
-                                customBorder: const CircleBorder(),
-                                onTap: () => _deleteAlbum(a),
-                                child: const Padding(
-                                  padding: EdgeInsets.all(6),
-                                  child: Icon(Icons.delete_outline,
-                                      size: 16, color: YukiColors.red),
-                                ),
+                              child: PopupMenuButton<String>(
+                                padding: EdgeInsets.zero,
+                                iconSize: 18,
+                                icon: const Icon(Icons.more_horiz_rounded,
+                                    size: 18, color: YukiColors.ink),
+                                tooltip: '相册操作',
+                                onSelected: (v) {
+                                  if (v == 'edit') {
+                                    _editAlbumDialog(a);
+                                  } else if (v == 'zip') {
+                                    _downloadAlbumZip(a);
+                                  } else if (v == 'delete') {
+                                    _deleteAlbum(a);
+                                  }
+                                },
+                                itemBuilder: (mCtx) => [
+                                  const PopupMenuItem(
+                                      value: 'edit', child: Text('编辑相册')),
+                                  if (a.imageCount > 0)
+                                    const PopupMenuItem(
+                                        value: 'zip', child: Text('打包下载 ZIP')),
+                                  const PopupMenuItem(
+                                    value: 'delete',
+                                    child: Text('删除相册',
+                                        style: TextStyle(color: YukiColors.red)),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
@@ -2011,23 +2668,40 @@ class _PhotosScreenState extends State<PhotosScreen> {
                   ),
                   Padding(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
-                    child: Row(
+                        const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Expanded(
-                          child: Text(
-                            a.name,
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                a.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 14,
+                                ),
+                              ),
+                            ),
+                            if (a.isDefault)
+                              const Icon(Icons.push_pin_outlined,
+                                  size: 14, color: YukiColors.muted),
+                          ],
+                        ),
+                        if (a.description.trim().isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            a.description.trim(),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                              fontSize: 14,
+                              fontSize: 11.5,
+                              color: YukiColors.muted,
                             ),
                           ),
-                        ),
-                        if (a.isDefault)
-                          const Icon(Icons.push_pin_outlined,
-                              size: 14, color: YukiColors.muted),
+                        ],
                       ],
                     ),
                   ),
@@ -2634,17 +3308,16 @@ class _PhotoLightboxScreenState extends State<_PhotoLightboxScreen> {
     if (_saving) return;
     setState(() => _saving = true);
     try {
-      final dir = await getApplicationDocumentsDirectory();
-      final saveDir = Directory(p.join(dir.path, 'YukiPanDownloads'));
-      if (!await saveDir.exists()) await saveDir.create(recursive: true);
-      final savePath = p.join(saveDir.path, _current.origName);
-      await widget.appState.api.downloadUrlToFile(
-        widget.appState.api.absoluteUrl(_current.url),
-        savePath,
+      final saved = await DownloadService.downloadFile(
+        context: context,
+        api: widget.appState.api,
+        url: widget.appState.api.absoluteUrl(_current.url),
+        filename: _current.origName,
+        saveToGallery: true,
       );
-      if (!mounted) return;
+      if (!mounted || saved == null) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已保存到：$savePath')),
+        SnackBar(content: Text('已保存到相册：$saved')),
       );
     } catch (e) {
       if (!mounted) return;
@@ -2653,6 +3326,26 @@ class _PhotoLightboxScreenState extends State<_PhotoLightboxScreen> {
       );
     } finally {
       if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _setAsAlbumCover() async {
+    final target = _current;
+    try {
+      await widget.appState.api.updateAlbum(
+        id: target.albumId,
+        coverImageId: target.id,
+      );
+      widget.onChanged();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已设为相册「${target.albumName}」封面')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('设置封面失败：$e')),
+      );
     }
   }
 
@@ -2741,7 +3434,7 @@ class _PhotoLightboxScreenState extends State<_PhotoLightboxScreen> {
                       const SizedBox(height: 14),
                       TextField(
                         controller: titleCtrl,
-                        maxLength: 120,
+                        maxLength: 160,
                         decoration: const InputDecoration(
                           labelText: '自定义名称（不改公开链接）',
                           hintText: '例如：2025国际ACM比赛',
@@ -2751,7 +3444,7 @@ class _PhotoLightboxScreenState extends State<_PhotoLightboxScreen> {
                       TextField(
                         controller: descCtrl,
                         maxLines: 3,
-                        maxLength: 500,
+                        maxLength: 2000,
                         decoration: const InputDecoration(
                           labelText: '备注 / 描述',
                           hintText: '记录拍摄背景、地点或人物…',
@@ -3048,12 +3741,6 @@ class _PhotoLightboxScreenState extends State<_PhotoLightboxScreen> {
                         onPressed: _copyLink,
                       ),
                       IconButton(
-                        tooltip: '复制 Markdown',
-                        icon: const Icon(Icons.code_rounded,
-                            color: YukiColors.paper, size: 20),
-                        onPressed: _copyMarkdown,
-                      ),
-                      IconButton(
                         tooltip: '下载原图',
                         icon: _saving
                             ? const SizedBox(
@@ -3088,13 +3775,33 @@ class _PhotoLightboxScreenState extends State<_PhotoLightboxScreen> {
                             color: YukiColors.paper, size: 20),
                         onPressed: _openInfoEditSheet,
                       ),
-                      if (loggedIn)
-                        IconButton(
-                          tooltip: '删除图片',
-                          icon: const Icon(Icons.delete_outline_rounded,
-                              color: YukiColors.red, size: 21),
-                          onPressed: _deleteImage,
-                        ),
+                      PopupMenuButton<String>(
+                        tooltip: '更多操作',
+                        icon: const Icon(Icons.more_vert_rounded,
+                            color: YukiColors.paper, size: 20),
+                        onSelected: (v) {
+                          if (v == 'md') {
+                            _copyMarkdown();
+                          } else if (v == 'cover') {
+                            _setAsAlbumCover();
+                          } else if (v == 'delete') {
+                            _deleteImage();
+                          }
+                        },
+                        itemBuilder: (mCtx) => [
+                          const PopupMenuItem(
+                              value: 'md', child: Text('复制 Markdown 引用')),
+                          if (loggedIn)
+                            const PopupMenuItem(
+                                value: 'cover', child: Text('设为所属相册封面')),
+                          if (loggedIn)
+                            const PopupMenuItem(
+                              value: 'delete',
+                              child: Text('删除图片',
+                                  style: TextStyle(color: YukiColors.red)),
+                            ),
+                        ],
+                      ),
                     ],
                   ),
                 ),

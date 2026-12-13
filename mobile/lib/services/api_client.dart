@@ -18,11 +18,17 @@ class ApiException implements Exception {
 class HealthProbeResult {
   final bool ok;
   final int rttMs;
+  final bool? dbOk;
+  final bool? redisOk;
+  final String? version;
   final String? error;
 
   const HealthProbeResult({
     required this.ok,
     required this.rttMs,
+    this.dbOk,
+    this.redisOk,
+    this.version,
     this.error,
   });
 }
@@ -222,6 +228,9 @@ class YukiApiClient {
       return HealthProbeResult(
         ok: ok,
         rttMs: sw.elapsedMilliseconds,
+        dbOk: body is Map<String, dynamic> ? body['db'] as bool? : null,
+        redisOk: body is Map<String, dynamic> ? body['redis'] as bool? : null,
+        version: body is Map<String, dynamic> ? body['version'] as String? : null,
         error: ok ? null : '服务端返回状态 ${resp.statusCode}',
       );
     } on DioException catch (e) {
@@ -283,6 +292,52 @@ class YukiApiClient {
       resp,
       (d) => UserInfo.fromJson(d as Map<String, dynamic>),
       skipAuthCallback: true,
+    );
+  }
+
+  Future<int> changePassword({
+    required String oldPassword,
+    required String newPassword,
+    bool revokeOthers = true,
+  }) async {
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/auth/password',
+          data: {
+            'old_password': oldPassword,
+            'new_password': newPassword,
+            'revoke_others': revokeOthers,
+          },
+        ));
+    return _unwrap(
+      resp,
+      (d) => ((d as Map<String, dynamic>)['revoked_others'] as num).toInt(),
+    );
+  }
+
+  Future<List<SessionView>> listSessions() async {
+    final resp = await _send(() => _dio.get<dynamic>('/api/auth/sessions'));
+    return _unwrap(
+      resp,
+      (d) => (d as List)
+          .map((e) => SessionView.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+
+  Future<int> revokeSession({String? id, bool othersOnly = false}) async {
+    final body = <String, dynamic>{};
+    if (othersOnly) {
+      body['others_only'] = true;
+    } else if (id != null) {
+      body['id'] = id;
+    }
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/auth/sessions/revoke',
+          data: body,
+        ));
+    return _unwrap(
+      resp,
+      (d) => ((d as Map<String, dynamic>)['revoked'] as num).toInt(),
     );
   }
 
@@ -357,6 +412,80 @@ class YukiApiClient {
           data: {'from': from, 'to': to},
         ));
     _unwrap(resp, (_) {});
+  }
+
+  Future<int> copyFs(String from, String to) async {
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/fs/copy',
+          data: {'from': from, 'to': to},
+        ));
+    return _unwrap(
+      resp,
+      (d) => ((d as Map<String, dynamic>)['copied_files'] as num).toInt(),
+    );
+  }
+
+  Future<List<FsSearchHit>> searchFs(String q, {String? path}) async {
+    final query = <String, dynamic>{'q': q};
+    if (path != null && path.isNotEmpty) query['path'] = path;
+    final resp = await _send(() => _dio.get<dynamic>(
+          '/api/fs/search',
+          queryParameters: query,
+        ));
+    return _unwrap(
+      resp,
+      (d) => (d as List)
+          .map((e) => FsSearchHit.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+
+  Future<FsInfoView> fsInfo(String path) async {
+    final resp = await _send(() => _dio.get<dynamic>(
+          '/api/fs/info',
+          queryParameters: {'path': path},
+        ));
+    return _unwrap(resp, (d) => FsInfoView.fromJson(d as Map<String, dynamic>));
+  }
+
+  Future<void> downloadFsZipToFile({
+    required List<String> paths,
+    required String savePath,
+    String? name,
+    void Function(int received, int total)? onProgress,
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      final resp = await _dio.download(
+        '/api/fs/zip',
+        savePath,
+        data: {
+          'paths': paths,
+          if (name != null && name.isNotEmpty) 'name': name,
+        },
+        options: Options(
+          method: 'POST',
+          contentType: Headers.jsonContentType,
+          receiveTimeout: Duration.zero,
+        ),
+        cancelToken: cancelToken,
+        onReceiveProgress: onProgress,
+      );
+      final status = resp.statusCode ?? 0;
+      if (status < 200 || status >= 300) {
+        final f = File(savePath);
+        if (await f.exists()) await f.delete();
+        if (status == 401) onUnauthorized?.call();
+        throw ApiException(status, '打包下载失败 ($status)');
+      }
+    } on DioException catch (e) {
+      final f = File(savePath);
+      if (await f.exists()) await f.delete();
+      if (e.type == DioExceptionType.cancel) {
+        throw const ApiException(0, '已取消');
+      }
+      throw const ApiException(0, '打包下载中断，请检查网络');
+    }
   }
 
   Future<void> deleteFs(String path, {bool recursive = false}) async {
@@ -470,9 +599,82 @@ class YukiApiClient {
     return _unwrap(resp, (d) => AlbumView.fromJson(d as Map<String, dynamic>));
   }
 
-  Future<void> deleteAlbum(String id) async {
+  Future<AlbumView> updateAlbum({
+    required String id,
+    String? name,
+    String? description,
+    String? coverImageId,
+    bool clearCover = false,
+    int? sortOrder,
+    bool? setDefault,
+  }) async {
+    final body = <String, dynamic>{'id': id};
+    if (name != null) body['name'] = name;
+    if (description != null) body['description'] = description;
+    if (clearCover) {
+      body['clear_cover'] = true;
+    } else if (coverImageId != null) {
+      body['cover_image_id'] = coverImageId;
+    }
+    if (sortOrder != null) body['sort_order'] = sortOrder;
+    if (setDefault != null) body['set_default'] = setDefault;
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/albums/update',
+          data: body,
+        ));
+    return _unwrap(resp, (d) => AlbumView.fromJson(d as Map<String, dynamic>));
+  }
+
+  Future<int> deleteAlbum(
+    String id, {
+    String? mode,
+    String? targetAlbumId,
+  }) async {
+    final body = <String, dynamic>{'id': id};
+    if (mode != null && mode.isNotEmpty) body['mode'] = mode;
+    if (targetAlbumId != null && targetAlbumId.isNotEmpty) {
+      body['target_album_id'] = targetAlbumId;
+    }
     final resp = await _send(() => _dio.post<dynamic>(
           '/api/albums/delete',
+          data: body,
+        ));
+    return _unwrap(resp, (d) {
+      if (d is Map<String, dynamic> && d['deleted_images'] is num) {
+        return (d['deleted_images'] as num).toInt();
+      }
+      return 0;
+    });
+  }
+
+  String albumZipUrl(String albumId) {
+    final uri = Uri.parse('$_baseUrl/api/albums/zip')
+        .replace(queryParameters: {'album_id': albumId});
+    return uri.toString();
+  }
+
+  Future<int> batchDeleteImages(List<String> ids) async {
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/images/batch-delete',
+          data: {'ids': ids},
+        ));
+    return _unwrap(
+      resp,
+      (d) => ((d as Map<String, dynamic>)['deleted'] as num).toInt(),
+    );
+  }
+
+  Future<TagView> renameTag(String id, String name) async {
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/tags/rename',
+          data: {'id': id, 'name': name},
+        ));
+    return _unwrap(resp, (d) => TagView.fromJson(d as Map<String, dynamic>));
+  }
+
+  Future<void> deleteTag(String id) async {
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/tags/delete',
           data: {'id': id},
         ));
     _unwrap(resp, (_) {});
@@ -601,12 +803,16 @@ class YukiApiClient {
     String? albumId,
     bool? isFavorite,
     List<String>? addTags,
+    List<String>? removeTags,
     String? titlePrefix,
   }) async {
     final body = <String, dynamic>{'ids': ids};
     if (albumId != null && albumId.isNotEmpty) body['album_id'] = albumId;
     if (isFavorite != null) body['is_favorite'] = isFavorite;
     if (addTags != null && addTags.isNotEmpty) body['add_tags'] = addTags;
+    if (removeTags != null && removeTags.isNotEmpty) {
+      body['remove_tags'] = removeTags;
+    }
     if (titlePrefix != null && titlePrefix.isNotEmpty) {
       body['title_prefix'] = titlePrefix;
     }
@@ -623,6 +829,8 @@ class YukiApiClient {
     required int size,
     String? albumId,
     List<String>? tags,
+    String? title,
+    String? description,
   }) async {
     final body = <String, dynamic>{
       'name': name,
@@ -631,6 +839,10 @@ class YukiApiClient {
     };
     if (albumId != null && albumId.isNotEmpty) body['album_id'] = albumId;
     if (tags != null && tags.isNotEmpty) body['tags'] = tags;
+    if (title != null && title.isNotEmpty) body['title'] = title;
+    if (description != null && description.isNotEmpty) {
+      body['description'] = description;
+    }
     final resp = await _send(() => _dio.post<dynamic>(
           '/api/images/instant',
           data: body,
@@ -643,10 +855,12 @@ class YukiApiClient {
     required String filename,
     String? albumId,
     List<String>? tags,
+    String? title,
+    String? description,
     void Function(int sent, int total)? onProgress,
     CancelToken? cancelToken,
   }) async {
-    // 顺序重要：file 字段在前，album_id / tags 文本字段在后（后端流式先读 file 再读可选字段）
+    // 顺序重要：file 字段在前，album_id / tags / title / description 文本字段在后
     final form = FormData();
     form.files.add(MapEntry(
       'file',
@@ -657,6 +871,12 @@ class YukiApiClient {
     }
     if (tags != null && tags.isNotEmpty) {
       form.fields.add(MapEntry('tags', jsonEncode(tags)));
+    }
+    if (title != null && title.isNotEmpty) {
+      form.fields.add(MapEntry('title', title));
+    }
+    if (description != null && description.isNotEmpty) {
+      form.fields.add(MapEntry('description', description));
     }
     final resp = await _send(() => _dio.post<dynamic>(
           '/api/images/upload',
@@ -869,13 +1089,88 @@ class YukiApiClient {
     return _unwrap(resp, (d) => GuestKeyView.fromJson(d as Map<String, dynamic>));
   }
 
+  Future<GuestKeyView> extendGuestKey({
+    required String id,
+    required String ttl,
+  }) async {
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/guest/keys/extend',
+          data: {'id': id, 'ttl': ttl},
+        ));
+    return _unwrap(resp, (d) => GuestKeyView.fromJson(d as Map<String, dynamic>));
+  }
+
+  Future<int> pruneGuestKeys() async {
+    final resp = await _send(() => _dio.post<dynamic>('/api/guest/keys/prune'));
+    return _unwrap(
+      resp,
+      (d) => ((d as Map<String, dynamic>)['pruned'] as num).toInt(),
+    );
+  }
+
+  Future<UploadResp> saveGuestToPrivate({
+    required String id,
+    String? dirPath,
+  }) async {
+    final body = <String, dynamic>{'id': id};
+    if (dirPath != null && dirPath.trim().isNotEmpty) {
+      body['dir_path'] = dirPath.trim();
+    }
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/guest/save-to-private',
+          data: body,
+        ));
+    return _unwrap(resp, (d) => UploadResp.fromJson(d as Map<String, dynamic>));
+  }
+
+  Future<ImageUploadResp> saveGuestToGallery({
+    required String id,
+    String? albumId,
+  }) async {
+    final body = <String, dynamic>{'id': id};
+    if (albumId != null && albumId.isNotEmpty) body['album_id'] = albumId;
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/guest/save-to-gallery',
+          data: body,
+        ));
+    return _unwrap(
+        resp, (d) => ImageUploadResp.fromJson(d as Map<String, dynamic>));
+  }
+
+  Future<GuestShareBatchResp> shareGuestBatch({
+    required List<String> paths,
+    String? keyId,
+    String? newKeyTtl,
+    String? newKeyNote,
+  }) async {
+    final body = <String, dynamic>{'paths': paths};
+    if (keyId != null && keyId.isNotEmpty) body['key_id'] = keyId;
+    if (newKeyTtl != null && newKeyTtl.isNotEmpty) {
+      body['new_key_ttl'] = newKeyTtl;
+    }
+    if (newKeyNote != null && newKeyNote.trim().isNotEmpty) {
+      body['new_key_note'] = newKeyNote.trim();
+    }
+    final resp = await _send(() => _dio.post<dynamic>(
+          '/api/guest/share-batch',
+          data: body,
+        ));
+    return _unwrap(
+        resp, (d) => GuestShareBatchResp.fromJson(d as Map<String, dynamic>));
+  }
+
   Future<PageData<GuestView>> listGuestFiles({
     int page = 1,
     int perPage = 20,
+    String? keyId,
+    String? q,
   }) async {
+    final query = <String, dynamic>{'page': page, 'per_page': perPage};
+    if (keyId != null && keyId.isNotEmpty) query['key_id'] = keyId;
+    if (q != null && q.trim().isNotEmpty) query['q'] = q.trim();
     final resp = await _send(() => _dio.get<dynamic>(
           '/api/guest/list',
-          queryParameters: {'page': page, 'per_page': perPage},
+          queryParameters: query,
         ));
     return _unwrap(resp, (d) {
       final map = d as Map<String, dynamic>;

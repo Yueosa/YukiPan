@@ -36,7 +36,12 @@ export function extOf(name) {
 
 const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif']
 const VIDEO_EXTS = ['mp4', 'webm']
-const TEXT_EXTS = ['txt', 'md', 'json', 'log', 'csv', 'xml', 'yaml', 'yml', 'toml', 'ini', 'conf', 'js', 'css', 'html', 'svg', 'sh']
+const TEXT_EXTS = [
+  'txt', 'md', 'json', 'log', 'csv', 'xml', 'yaml', 'yml', 'toml', 'ini', 'conf', 'env',
+  'gitignore', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'vue', 'css', 'scss', 'less', 'html', 'svg',
+  'sh', 'bash', 'zsh', 'rs', 'py', 'dart', 'go', 'java', 'kt', 'kts', 'c', 'h', 'cpp', 'hpp',
+  'sql', 'gradle', 'properties', 'dockerfile', 'makefile', 'cmake', 'rb', 'php', 'swift',
+]
 
 export function isImageName(name) {
   return IMAGE_EXTS.includes(extOf(name))
@@ -44,6 +49,10 @@ export function isImageName(name) {
 
 export function isVideoName(name) {
   return VIDEO_EXTS.includes(extOf(name))
+}
+
+export function isPdfName(name) {
+  return extOf(name) === 'pdf'
 }
 
 export function isTextName(name) {

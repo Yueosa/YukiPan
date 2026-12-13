@@ -10,6 +10,7 @@ description = "YukiPan HTTP 接口：路由、wire 类型与鉴权/限流中间�
 axum = { workspace = true }
 axum-extra = { workspace = true }
 chrono = { workspace = true }
+crc32fast = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

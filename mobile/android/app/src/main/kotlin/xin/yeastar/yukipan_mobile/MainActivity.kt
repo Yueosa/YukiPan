@@ -1,17 +1,23 @@
 package xin.yeastar.yukipan_mobile
 
+import android.content.ContentValues
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -19,6 +25,7 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
     companion object {
         private const val SHARE_CHANNEL = "yukipan/share"
+        private const val DOWNLOADS_CHANNEL = "yukipan/downloads"
     }
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -46,6 +53,137 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DOWNLOADS_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "saveToGallery" -> {
+                    val srcPath = call.argument<String>("srcPath") ?: ""
+                    val filename = call.argument<String>("filename") ?: "image.jpg"
+                    val mime = call.argument<String>("mime") ?: guessMime(filename)
+                    ioExecutor.execute {
+                        try {
+                            val saved = saveToPublicMediaStore(srcPath, filename, mime, toGallery = true)
+                            mainHandler.post { result.success(saved) }
+                        } catch (e: Exception) {
+                            mainHandler.post { result.error("SAVE_GALLERY_FAILED", e.message, null) }
+                        }
+                    }
+                }
+                "saveToDownloads" -> {
+                    val srcPath = call.argument<String>("srcPath") ?: ""
+                    val filename = call.argument<String>("filename") ?: "file"
+                    val mime = call.argument<String>("mime") ?: guessMime(filename)
+                    ioExecutor.execute {
+                        try {
+                            val saved = saveToPublicMediaStore(srcPath, filename, mime, toGallery = false)
+                            mainHandler.post { result.success(saved) }
+                        } catch (e: Exception) {
+                            mainHandler.post { result.error("SAVE_DOWNLOAD_FAILED", e.message, null) }
+                        }
+                    }
+                }
+                "openLocalFile" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val mime = call.argument<String>("mime") ?: guessMime(path)
+                    try {
+                        openFileWithSystemApp(path, mime)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("OPEN_FAILED", e.message, null)
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun guessMime(filename: String): String {
+        val ext = filename.substringAfterLast('.', "").lowercase()
+        if (ext.isNotEmpty()) {
+            val found = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            if (!found.isNullOrEmpty()) return found
+        }
+        return "application/octet-stream"
+    }
+
+    private fun saveToPublicMediaStore(
+        srcPath: String,
+        rawName: String,
+        mime: String,
+        toGallery: Boolean,
+    ): String {
+        val srcFile = File(srcPath)
+        require(srcFile.exists()) { "源文件不存在" }
+        val safeName = rawName.substringAfterLast('/').substringAfterLast('\\')
+            .replace("\u0000", "").trim().ifEmpty { "file_${System.currentTimeMillis()}" }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = if (toGallery) {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            }
+            val relDir = if (toGallery) {
+                "${Environment.DIRECTORY_PICTURES}/YukiPan"
+            } else {
+                "${Environment.DIRECTORY_DOWNLOADS}/YukiPan"
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(collection, values)
+                ?: throw IllegalStateException("无法创建系统媒体存储项")
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(srcFile).use { inp -> inp.copyTo(out) }
+                } ?: throw IllegalStateException("无法写入系统媒体存储")
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                return "$relDir/$safeName"
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val pubDir = Environment.getExternalStoragePublicDirectory(
+                if (toGallery) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
+            )
+            val targetDir = File(pubDir, "YukiPan")
+            if (!targetDir.exists()) targetDir.mkdirs()
+            var target = File(targetDir, safeName)
+            var idx = 1
+            while (target.exists()) {
+                val dot = safeName.lastIndexOf('.')
+                val nextName = if (dot > 0) {
+                    "${safeName.substring(0, dot)} ($idx)${safeName.substring(dot)}"
+                } else {
+                    "$safeName ($idx)"
+                }
+                target = File(targetDir, nextName)
+                idx++
+            }
+            srcFile.copyTo(target, overwrite = false)
+            MediaScannerConnection.scanFile(this, arrayOf(target.absolutePath), arrayOf(mime), null)
+            return target.absolutePath
+        }
+    }
+
+    private fun openFileWithSystemApp(path: String, mime: String) {
+        val file = File(path)
+        require(file.exists()) { "文件不存在" }
+        val uri = FileProvider.getUriForFile(this, "$packageName.yukipan.fileprovider", file)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "打开方式").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(chooser)
     }
 
     override fun onNewIntent(intent: Intent) {

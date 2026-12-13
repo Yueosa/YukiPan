@@ -11,6 +11,8 @@ readonly CONFIRM="${2:-}"
 readonly WITH_DATA_ARG="${3:-}"
 readonly BACKUP_ROOT="/var/backups/yukipan"
 readonly DATA_ROOT="/var/lib/yukipan"
+readonly CONFIG_FILE="/etc/yukipan/config.toml"
+readonly LOCK_FILE="/run/lock/yukipan-deploy.lock"
 readonly BACKUP="$BACKUP_ROOT/$BACKUP_ID"
 
 [[ $EUID -eq 0 ]] || { echo "请以 root 运行" >&2; exit 1; }
@@ -29,6 +31,9 @@ readonly WITH_DATA
 
 [[ -d "$BACKUP" ]] || { echo "备份不存在：$BACKUP" >&2; exit 1; }
 
+exec 9>"$LOCK_FILE"
+flock -n 9 || { echo "另一个 YukiPan 部署或恢复正在运行" >&2; exit 1; }
+
 (
     cd "$BACKUP"
     sha256sum --check MANIFEST.sha256
@@ -39,28 +44,37 @@ if [[ "$WITH_DATA" == true && ! -f "$BACKUP/data.tar.gz" ]]; then
     exit 1
 fi
 
+DATABASE_URL=""
+if [[ -r "$CONFIG_FILE" ]]; then
+    DATABASE_URL="$(sed -n 's/^database_url[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$CONFIG_FILE" | head -n 1)"
+fi
+USE_EXTERNAL_PG=false
+if [[ -n "$DATABASE_URL" && "$DATABASE_URL" != *"/var/run/postgresql"* && "$DATABASE_URL" != *"127.0.0.1"* && "$DATABASE_URL" != *"localhost"* ]]; then
+    USE_EXTERNAL_PG=true
+fi
+readonly DATABASE_URL USE_EXTERNAL_PG
+
 readonly RESTORE_DB="yukipan_restore_${BACKUP_ID//[^0-9A-Za-z]/_}"
 readonly OLD_DB="yukipan_before_${BACKUP_ID//[^0-9A-Za-z]/_}"
 readonly DATA_STAGE="$DATA_ROOT/.data-restore-$BACKUP_ID"
 readonly DATA_OLD="$DATA_ROOT/data-before-$BACKUP_ID"
 
 [[ ! -e "$DATA_OLD" ]] || { echo "保留目录已存在：$DATA_OLD" >&2; exit 1; }
-if runuser -u postgres -- psql -tAc \
-    "SELECT 1 FROM pg_database WHERE datname = '$OLD_DB'" | grep -qx '1'; then
-    echo "保留数据库已存在：$OLD_DB" >&2
-    exit 1
-fi
-runuser -u postgres -- dropdb --if-exists "$RESTORE_DB"
-runuser -u postgres -- createdb --owner=yukipan "$RESTORE_DB"
-# The backup directory is intentionally root-only because it also contains
-# config.toml. Open the dump as root, then pass the read-only descriptor to
-# pg_restore running as the database owner so restored objects remain owned by
-# the application role even though the dump deliberately contains no owners.
-if ! runuser -u yukipan -- pg_restore \
-    --exit-on-error --no-owner --no-acl \
-    --dbname="$RESTORE_DB" < "$BACKUP/database.dump"; then
+
+if [[ "$USE_EXTERNAL_PG" == false ]]; then
+    if runuser -u postgres -- psql -tAc \
+        "SELECT 1 FROM pg_database WHERE datname = '$OLD_DB'" | grep -qx '1'; then
+        echo "保留数据库已存在：$OLD_DB" >&2
+        exit 1
+    fi
     runuser -u postgres -- dropdb --if-exists "$RESTORE_DB"
-    exit 1
+    runuser -u postgres -- createdb --owner=yukipan "$RESTORE_DB"
+    if ! runuser -u yukipan -- pg_restore \
+        --exit-on-error --no-owner --no-acl \
+        --dbname="$RESTORE_DB" < "$BACKUP/database.dump"; then
+        runuser -u postgres -- dropdb --if-exists "$RESTORE_DB"
+        exit 1
+    fi
 fi
 
 if [[ "$WITH_DATA" == true ]]; then
@@ -74,36 +88,41 @@ if [[ "$WITH_DATA" == true ]]; then
 fi
 
 systemctl stop yukipan-server.service
-runuser -u postgres -- psql --dbname=postgres --set=ON_ERROR_STOP=1 \
-    --set=restore_db="$RESTORE_DB" <<'SQL'
+if [[ "$USE_EXTERNAL_PG" == true ]]; then
+    pg_restore --clean --if-exists --exit-on-error --no-owner --no-acl \
+        --dbname="$DATABASE_URL" < "$BACKUP/database.dump"
+else
+    runuser -u postgres -- psql --dbname=postgres --set=ON_ERROR_STOP=1 \
+        --set=restore_db="$RESTORE_DB" <<'SQL'
 SELECT pg_terminate_backend(pid)
   FROM pg_stat_activity
  WHERE datname IN ('yukipan', :'restore_db')
    AND pid <> pg_backend_pid();
 SQL
 
-runuser -u postgres -- psql --dbname=postgres --set=ON_ERROR_STOP=1 \
-    --set=old_db="$OLD_DB" <<'SQL'
+    runuser -u postgres -- psql --dbname=postgres --set=ON_ERROR_STOP=1 \
+        --set=old_db="$OLD_DB" <<'SQL'
 ALTER DATABASE yukipan RENAME TO :"old_db";
 SQL
-if ! runuser -u postgres -- psql --dbname=postgres --set=ON_ERROR_STOP=1 \
-    --set=restore_db="$RESTORE_DB" <<'SQL'
+    if ! runuser -u postgres -- psql --dbname=postgres --set=ON_ERROR_STOP=1 \
+        --set=restore_db="$RESTORE_DB" <<'SQL'
 ALTER DATABASE :"restore_db" RENAME TO yukipan;
 SQL
-then
-    warn="临时数据库切换失败"
-    if runuser -u postgres -- psql --dbname=postgres --set=ON_ERROR_STOP=1 \
-        --set=old_db="$OLD_DB" <<'SQL'
+    then
+        warn="临时数据库切换失败"
+        if runuser -u postgres -- psql --dbname=postgres --set=ON_ERROR_STOP=1 \
+            --set=old_db="$OLD_DB" <<'SQL'
 ALTER DATABASE :"old_db" RENAME TO yukipan;
 SQL
-    then
-        systemctl reset-failed yukipan-server.service 2>/dev/null || true
-        systemctl start yukipan-server.service
-        echo "$warn；已恢复原数据库" >&2
-    else
-        echo "$warn，且原数据库自动复原失败；请立即人工处理" >&2
+        then
+            systemctl reset-failed yukipan-server.service 2>/dev/null || true
+            systemctl start yukipan-server.service
+            echo "$warn；已恢复原数据库" >&2
+        else
+            echo "$warn，且原数据库自动复原失败；请立即人工处理" >&2
+        fi
+        exit 1
     fi
-    exit 1
 fi
 
 if [[ "$WITH_DATA" == true ]]; then

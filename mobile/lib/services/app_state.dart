@@ -23,6 +23,8 @@ class UploadTask {
   String error;
   CancelToken? cancelToken;
   bool cancelled = false;
+  int? batchId;
+  Future<void> Function(UploadTask task)? runner;
 
   UploadTask({
     required this.id,
@@ -33,7 +35,23 @@ class UploadTask {
     this.progress = 0,
     this.note = '',
     this.error = '',
+    this.batchId,
+    this.runner,
   });
+
+  bool get isActive =>
+      phase == UploadTaskPhase.queued ||
+      phase == UploadTaskPhase.hashing ||
+      phase == UploadTaskPhase.uploading;
+
+  bool get canRetry => phase == UploadTaskPhase.error && runner != null;
+}
+
+class _UploadBatchTracker {
+  int remaining;
+  final VoidCallback? onDone;
+
+  _UploadBatchTracker({required this.remaining, this.onDone});
 }
 
 class ConnectionDiagResult {
@@ -102,9 +120,13 @@ class AppState extends ChangeNotifier {
   // SSE 防抖合并器（避免批量上传时高频触发多次刷新）
   final Map<String, Timer> _sseDebounce = {};
 
-  // 独立上传队列通知器（避免上传进度每帧触发全量 4 个主 Tab 重建）
+  // 独立上传队列通知器（3 路并发 worker 调度，避免上传进度每帧触发全量 4 个主 Tab 重建）
+  static const int maxConcurrentUploads = 3;
   final ValueNotifier<int> uploadTick = ValueNotifier<int>(0);
   int _uploadSeq = 0;
+  int _batchSeq = 0;
+  int _activeUploadWorkers = 0;
+  final Map<int, _UploadBatchTracker> _batchTrackers = {};
   final List<UploadTask> uploads = [];
 
   AppState() {
@@ -473,22 +495,131 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  // ---------- 上传队列管理（走独立 uploadTick 通知器） ----------
+  // ---------- 3 路并发后台上传队列管理（走独立 uploadTick 通知器） ----------
 
   UploadTask addUploadTask({
     required String displayName,
     required String spaceLabel,
     required int size,
+    int? batchId,
+    Future<void> Function(UploadTask task)? runner,
   }) {
     final task = UploadTask(
       id: ++_uploadSeq,
       displayName: displayName,
       spaceLabel: spaceLabel,
       size: size,
+      batchId: batchId,
+      runner: runner,
     );
     uploads.insert(0, task);
     uploadTick.value++;
     return task;
+  }
+
+  /// 批量将任务推入 3 路并发后台上传队列（立即返回，不阻塞用户继续添加更多批次）。
+  int enqueueUploadTasks({
+    required String spaceLabel,
+    required List<
+        ({
+          String displayName,
+          int size,
+          Future<void> Function(UploadTask task) run,
+        })> items,
+    VoidCallback? onBatchDone,
+  }) {
+    if (items.isEmpty) return 0;
+    final batchId = ++_batchSeq;
+    _batchTrackers[batchId] = _UploadBatchTracker(
+      remaining: items.length,
+      onDone: onBatchDone,
+    );
+    for (final item in items) {
+      uploads.insert(
+        0,
+        UploadTask(
+          id: ++_uploadSeq,
+          displayName: item.displayName,
+          spaceLabel: spaceLabel,
+          size: item.size,
+          batchId: batchId,
+          runner: item.run,
+        ),
+      );
+    }
+    // 保持队列长度合理
+    if (uploads.length > 200) {
+      uploads.removeWhere((t) =>
+          uploads.length > 200 &&
+          (t.phase == UploadTaskPhase.done ||
+              t.phase == UploadTaskPhase.skipped));
+    }
+    uploadTick.value++;
+    _pumpUploadQueue();
+    return batchId;
+  }
+
+  void _pumpUploadQueue() {
+    while (_activeUploadWorkers < maxConcurrentUploads) {
+      UploadTask? next;
+      for (var i = uploads.length - 1; i >= 0; i--) {
+        final t = uploads[i];
+        if (t.phase == UploadTaskPhase.queued && t.runner != null) {
+          next = t;
+          break;
+        }
+      }
+      if (next == null) break;
+      _activeUploadWorkers++;
+      unawaited(_executeQueuedTask(next));
+    }
+  }
+
+  Future<void> _executeQueuedTask(UploadTask task) async {
+    final run = task.runner;
+    if (run == null || task.cancelled) {
+      _activeUploadWorkers--;
+      _finishBatchItem(task.batchId);
+      _pumpUploadQueue();
+      return;
+    }
+    task.phase = UploadTaskPhase.uploading;
+    task.progress = 0;
+    task.error = '';
+    task.cancelToken = CancelToken();
+    uploadTick.value++;
+    try {
+      await run(task);
+      if (task.cancelled) {
+        task.phase = UploadTaskPhase.error;
+        task.error = '已取消';
+      } else if (task.phase != UploadTaskPhase.done) {
+        task.phase = UploadTaskPhase.done;
+        task.progress = 1.0;
+      }
+    } catch (e) {
+      task.phase = UploadTaskPhase.error;
+      task.error = task.cancelled ? '已取消' : e.toString();
+    } finally {
+      task.cancelToken = null;
+      _activeUploadWorkers--;
+      uploadTick.value++;
+      _finishBatchItem(task.batchId);
+      _pumpUploadQueue();
+    }
+  }
+
+  void _finishBatchItem(int? batchId) {
+    if (batchId == null) return;
+    final tracker = _batchTrackers[batchId];
+    if (tracker == null) return;
+    tracker.remaining -= 1;
+    if (tracker.remaining <= 0) {
+      _batchTrackers.remove(batchId);
+      try {
+        tracker.onDone?.call();
+      } catch (_) {}
+    }
   }
 
   void notifyUploadUpdate() {
@@ -496,13 +627,56 @@ class AppState extends ChangeNotifier {
   }
 
   void cancelUpload(UploadTask task) {
+    final wasQueued = task.phase == UploadTaskPhase.queued;
     task.cancelled = true;
     task.cancelToken?.cancel('用户取消');
     if (task.phase != UploadTaskPhase.done) {
       task.phase = UploadTaskPhase.error;
       task.error = '已取消';
     }
+    if (wasQueued && task.runner != null) {
+      _finishBatchItem(task.batchId);
+    }
     uploadTick.value++;
+  }
+
+  void cancelAllUploads() {
+    for (final t in List<UploadTask>.from(uploads)) {
+      if (t.isActive) {
+        cancelUpload(t);
+      }
+    }
+  }
+
+  void retryUpload(UploadTask task) {
+    if (!task.canRetry) return;
+    task.cancelled = false;
+    task.error = '';
+    task.note = '';
+    task.progress = 0;
+    task.phase = UploadTaskPhase.queued;
+    task.batchId = null;
+    uploadTick.value++;
+    _pumpUploadQueue();
+  }
+
+  void retryAllFailedUploads() {
+    var count = 0;
+    for (final t in uploads) {
+      if (t.canRetry) {
+        t.cancelled = false;
+        t.error = '';
+        t.note = '';
+        t.progress = 0;
+        t.phase = UploadTaskPhase.queued;
+        t.batchId = null;
+        count++;
+      }
+    }
+    if (count > 0) {
+      uploadTick.value++;
+      _pumpUploadQueue();
+    }
   }
 
   void dismissUpload(UploadTask task) {

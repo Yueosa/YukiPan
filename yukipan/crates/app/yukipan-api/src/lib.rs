@@ -10,8 +10,10 @@ pub mod images;
 mod quota;
 mod util;
 mod wire;
+pub mod zip_stream;
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use yukipan_config::Config;
@@ -41,12 +43,19 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
+        .route("/api/auth/password", post(auth::change_password))
+        .route("/api/auth/sessions", get(auth::list_sessions))
+        .route("/api/auth/sessions/revoke", post(auth::revoke_session))
         .route("/api/quota", get(quota::quota))
         .route("/api/blobs/check", post(blobs::check))
         .route("/api/fs/list", get(fs::list))
+        .route("/api/fs/search", get(fs::search))
+        .route("/api/fs/info", get(fs::info))
         .route("/api/fs/mkdir", post(fs::mkdir))
         .route("/api/fs/move", post(fs::move_entry))
+        .route("/api/fs/copy", post(fs::copy_entry))
         .route("/api/fs/delete", post(fs::delete))
+        .route("/api/fs/zip", post(fs::download_zip))
         // 私有区无单文件上限 (大文件走这里), 摘掉 axum 默认 2MB body 限制;
         // 大小由配额闸与 nginx client_max_body_size 卡。
         .route(
@@ -59,11 +68,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/fs/thumb", get(fs::thumb))
         // 图床: 公开读
         .route("/api/albums", get(images::list_albums))
+        .route("/api/albums/zip", get(images::download_album_zip))
         .route("/api/images/list", get(images::list_images))
         .route("/api/images/months", get(images::list_months))
         .route("/api/tags", get(images::list_tags))
         // 图床: 登录管理
         .route("/api/albums", post(images::create_album))
+        .route("/api/albums/update", post(images::update_album))
         .route("/api/albums/delete", post(images::delete_album))
         .route("/api/albums/filenames", get(images::list_album_filenames))
         .route(
@@ -72,12 +83,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/images/instant", post(images::instant))
         .route("/api/images/delete", post(images::delete_image))
+        .route("/api/images/batch-delete", post(images::batch_delete_images))
         .route("/api/images/tags", post(images::set_tags))
         .route("/api/images/meta", post(images::update_meta))
         .route("/api/images/batch-meta", post(images::batch_meta))
         .route("/api/images/share", post(images::share))
         .route("/api/images/share-dir", post(images::share_dir))
         .route("/api/images/share-batch", post(images::share_batch))
+        .route("/api/tags/rename", post(images::rename_tag))
+        .route("/api/tags/delete", post(images::delete_tag))
         // 访客: 匿名上传 (限流走 Limiter, 摘默认 body 限制, 50MB 档在 handler 里卡)
         .route(
             "/api/guest/upload",
@@ -88,7 +102,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guest/delete", post(guest::delete))
         .route("/api/guest/clear", post(guest::clear))
         .route("/api/guest/share", post(guest::share))
+        .route("/api/guest/share-batch", post(guest::share_batch))
         .route("/api/guest/bind-key", post(guest::bind_key))
+        .route("/api/guest/save-to-private", post(guest::save_to_private))
+        .route("/api/guest/save-to-gallery", post(guest::save_to_gallery))
         .route(
             "/api/guest/admin-upload",
             post(guest::admin_upload).layer(DefaultBodyLimit::disable()),
@@ -98,13 +115,35 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guest/key-files", get(guest::key_files))
         .route("/api/guest/keys", get(guest::list_keys).post(guest::create_key))
         .route("/api/guest/keys/rename", post(guest::rename_key))
+        .route("/api/guest/keys/extend", post(guest::extend_key))
         .route("/api/guest/keys/revoke", post(guest::revoke_key))
+        .route("/api/guest/keys/prune", post(guest::prune_keys))
         .with_state(state)
 }
 
-/// `GET /api/health` → `{ ok: true }` (文档第 7 章, 不走统一信封)。
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true }))
+/// `GET /api/health` → 真实健康探活 (检查 DB、Redis、磁盘可用空间与版本号; DB 不可达或超时回 503)。
+async fn health(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let db_ok = matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), state.store.ping()).await,
+        Ok(Ok(()))
+    );
+    let redis_ok = state.limiter.is_connected().await;
+    let disk_free = yukipan_store::disk_free(state.blobs.data_root()).ok();
+    let status = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "ok": db_ok,
+            "db": db_ok,
+            "redis": redis_ok,
+            "disk_free": disk_free,
+            "version": "0.3.0"
+        })),
+    )
 }
 
 #[cfg(test)]
@@ -118,6 +157,7 @@ mod tests {
     /// 懒连接池: 不真正建连, 用于不触库的用例 (无 cookie、入参不合法)。
     fn test_state() -> AppState {
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy("postgres://127.0.0.1:1/none")
             .expect("懒连接池");
         AppState {
@@ -137,13 +177,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_ok() {
+    async fn health_reports_unhealthy_without_db() {
         let resp = router(test_state())
             .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(json(resp).await, serde_json::json!({ "ok": true }));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let v = json(resp).await;
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["db"], false);
+        assert_eq!(v["redis"], false);
+        assert_eq!(v["version"], "0.3.0");
+    }
+
+    #[tokio::test]
+    async fn auth_management_routes_require_login() {
+        for (method, uri, body) in [
+            ("GET", "/api/auth/sessions", Body::empty()),
+            (
+                "POST",
+                "/api/auth/password",
+                Body::from(r#"{"old_password":"a","new_password":"bbbbbb"}"#),
+            ),
+            (
+                "POST",
+                "/api/auth/sessions/revoke",
+                Body::from(r#"{"others_only":true}"#),
+            ),
+        ] {
+            let mut req = Request::builder().method(method).uri(uri);
+            if method == "POST" {
+                req = req.header("content-type", "application/json");
+            }
+            let resp = router(test_state())
+                .oneshot(req.body(body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
     }
 
     #[tokio::test]
@@ -201,8 +272,23 @@ mod tests {
             ("POST", "/api/guest/share", Body::from(r#"{"path":"a.txt"}"#)),
             (
                 "POST",
+                "/api/guest/share-batch",
+                Body::from(r#"{"paths":["a.txt"]}"#),
+            ),
+            (
+                "POST",
                 "/api/guest/bind-key",
                 Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000","key_id":null}"#),
+            ),
+            (
+                "POST",
+                "/api/guest/save-to-private",
+                Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000"}"#),
+            ),
+            (
+                "POST",
+                "/api/guest/save-to-gallery",
+                Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000"}"#),
             ),
             ("POST", "/api/guest/admin-upload", Body::empty()),
             ("GET", "/api/guest/keys", Body::empty()),
@@ -214,9 +300,15 @@ mod tests {
             ),
             (
                 "POST",
+                "/api/guest/keys/extend",
+                Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000","ttl":"1h"}"#),
+            ),
+            (
+                "POST",
                 "/api/guest/keys/revoke",
                 Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000"}"#),
             ),
+            ("POST", "/api/guest/keys/prune", Body::empty()),
         ];
         for (method, uri, body) in cases {
             let resp = router(test_state())
@@ -241,6 +333,11 @@ mod tests {
             ("POST", "/api/albums", Body::from(r#"{"name":"a"}"#)),
             (
                 "POST",
+                "/api/albums/update",
+                Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000","name":"b"}"#),
+            ),
+            (
+                "POST",
                 "/api/albums/delete",
                 Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000"}"#),
             ),
@@ -253,6 +350,21 @@ mod tests {
             (
                 "POST",
                 "/api/images/delete",
+                Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000"}"#),
+            ),
+            (
+                "POST",
+                "/api/images/batch-delete",
+                Body::from(r#"{"ids":["00000000-0000-0000-0000-000000000000"]}"#),
+            ),
+            (
+                "POST",
+                "/api/tags/rename",
+                Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000","name":"x"}"#),
+            ),
+            (
+                "POST",
+                "/api/tags/delete",
                 Body::from(r#"{"id":"00000000-0000-0000-0000-000000000000"}"#),
             ),
             (
@@ -301,9 +413,13 @@ mod tests {
     async fn fs_routes_require_login() {
         let cases: Vec<(&str, &str, Body)> = vec![
             ("GET", "/api/fs/list?path=", Body::empty()),
+            ("GET", "/api/fs/search?q=a", Body::empty()),
+            ("GET", "/api/fs/info?path=a", Body::empty()),
             ("POST", "/api/fs/mkdir", Body::from(r#"{"path":"a"}"#)),
             ("POST", "/api/fs/move", Body::from(r#"{"from":"a","to":"b"}"#)),
+            ("POST", "/api/fs/copy", Body::from(r#"{"from":"a","to":"b"}"#)),
             ("POST", "/api/fs/delete", Body::from(r#"{"path":"a"}"#)),
+            ("POST", "/api/fs/zip", Body::from(r#"{"paths":["a"]}"#)),
             ("POST", "/api/fs/upload?path=", Body::empty()),
             (
                 "POST",

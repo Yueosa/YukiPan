@@ -1,11 +1,14 @@
 <script setup>
 import { useRouter } from 'vue-router'
-import { auth, logout } from '../store'
+import { auth, ui, sse, logout } from '../store'
+import { uploadQueue, uploadQueueStats, toggleUploadDrawer } from '../uploadQueue'
+import Icon from './Icon.vue'
 
 const router = useRouter()
 
 async function onLogout() {
   await logout()
+  ui.accountModalOpen = false
   const r = router.currentRoute.value
   if (r.meta && !r.meta.public) {
     router.push('/login')
@@ -25,11 +28,36 @@ async function onLogout() {
       <router-link to="/guest" class="topbar__link" active-class="topbar__link--active">访客</router-link>
     </nav>
     <div class="topbar__side mono">
+      <button
+        v-if="uploadQueue.tasks.length > 0"
+        class="topbar__queue"
+        :class="{
+          'topbar__queue--active': uploadQueueStats.activeCount.value > 0,
+          'topbar__queue--err': uploadQueueStats.failedCount.value > 0 && uploadQueueStats.activeCount.value === 0,
+        }"
+        title="查看上传队列"
+        @click="toggleUploadDrawer"
+      >
+        <Icon name="upload" :size="13" />
+        <span v-if="uploadQueueStats.activeCount.value > 0">
+          {{ uploadQueueStats.activeCount.value }} · {{ Math.round(uploadQueueStats.overallProgress.value * 100) }}%
+        </span>
+        <span v-else-if="uploadQueueStats.failedCount.value > 0">
+          失败 {{ uploadQueueStats.failedCount.value }}
+        </span>
+        <span v-else>队列 {{ uploadQueue.tasks.length }}</span>
+      </button>
+
       <template v-if="auth.user">
-        <span class="topbar__pill">
+        <button class="topbar__pill" title="账号、空间配额与连接测速" @click="ui.accountModalOpen = true">
+          <span
+            class="topbar__dot"
+            :class="`topbar__dot--${sse.status}`"
+            :title="sse.status === 'connected' ? '实时同步已连接' : '实时同步连接中'"
+          />
           <img src="/favicon.jpg" alt="" class="topbar__avatar" />
           <span class="topbar__user" :title="auth.user.username">{{ auth.user.username }}</span>
-        </span>
+        </button>
         <button class="topbar__action" @click="onLogout">退出</button>
       </template>
       <router-link v-else-if="$route.path !== '/login'" to="/login" class="topbar__action">登录</router-link>
@@ -119,15 +147,63 @@ async function onLogout() {
   color: var(--muted);
 }
 
+.topbar__queue {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid var(--soft);
+  border-radius: 999px;
+  background: var(--paper-raised);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.topbar__queue--active {
+  border-color: var(--ink);
+}
+
+.topbar__queue--err {
+  border-color: var(--red);
+  color: var(--red);
+}
+
 .topbar__pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 9px 3px 4px;
+  padding: 3px 9px 3px 6px;
   border: 1px solid var(--soft);
   border-radius: 999px;
   background: var(--paper-raised);
-  max-width: 140px;
+  max-width: 156px;
+  font: inherit;
+  cursor: pointer;
+  transition: border-color .2s var(--ease-out);
+}
+
+.topbar__pill:hover {
+  border-color: var(--ink);
+}
+
+.topbar__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #b0a999;
+  flex: none;
+}
+
+.topbar__dot--connected {
+  background: #2f7d4d;
+}
+
+.topbar__dot--connecting,
+.topbar__dot--reconnecting {
+  background: #d9822b;
 }
 
 .topbar__avatar {

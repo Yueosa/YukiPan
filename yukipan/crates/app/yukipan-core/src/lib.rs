@@ -32,6 +32,9 @@ pub enum CoreError {
     /// user add 收到空密码。
     #[error("密码不能为空")]
     EmptyPassword,
+    /// 用户不存在。
+    #[error("用户不存在: {0}")]
+    UserNotFound(String),
 }
 
 /// 装配并运行, 直到收到 SIGINT/SIGTERM 后优雅退出。
@@ -51,7 +54,7 @@ pub async fn run() -> Result<(), CoreError> {
         config: config.clone(),
         events: EventBus::new(),
     };
-    spawn_guest_sweeper(state.clone());
+    spawn_background_sweeper(state.clone());
     let app = yukipan_api::router(state);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     info!(listen = %config.listen, "HTTP 服务启动");
@@ -64,12 +67,14 @@ pub async fn run() -> Result<(), CoreError> {
     Ok(())
 }
 
-/// TTL 清扫 (文档第 4、6 章): 启动先立即跑一遍, 之后每 60 秒扫一次 (保证 30m 密钥到点迅速失效)。
-fn spawn_guest_sweeper(state: AppState) {
-    info!("访客 TTL 清扫任务已启动 (每 60 秒, 启动即扫一轮)");
+/// 后台清扫任务:
+/// - 每 60 秒清扫过期访客指向
+/// - 每 10 分钟清扫过期登录会话 + 滞留超过 2 小时的 `tmp/` 上传残留文件
+fn spawn_background_sweeper(state: AppState) {
+    info!("后台清扫任务已启动 (访客每 60 秒，会话与 tmp 残留每 10 分钟)");
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-        // interval 第一次 tick 立即触发, 正好当启动即扫用。
+        let mut tick: u64 = 0;
         loop {
             interval.tick().await;
             match yukipan_store::sweep_expired_guests(&state.blobs, &state.store).await {
@@ -81,8 +86,49 @@ fn spawn_guest_sweeper(state: AppState) {
                 Ok(_) => {}
                 Err(e) => error!("TTL 清扫失败 (下轮重试): {e}"),
             }
+            if tick.is_multiple_of(10) {
+                match state.store.sweep_expired_sessions().await {
+                    Ok(n) if n > 0 => info!("会话清扫: 清掉 {n} 条过期会话"),
+                    Ok(_) => {}
+                    Err(e) => error!("会话清扫失败: {e}"),
+                }
+                let cleaned_tmp = cleanup_stale_tmp(
+                    state.blobs.data_root(),
+                    std::time::Duration::from_secs(7200),
+                );
+                if cleaned_tmp > 0 {
+                    info!("临时文件清扫: 清掉 {cleaned_tmp} 个滞留上传文件");
+                }
+            }
+            tick = tick.wrapping_add(1);
         }
     });
+}
+
+fn cleanup_stale_tmp(data_root: &Path, max_age: std::time::Duration) -> u64 {
+    let tmp_dir = data_root.join("tmp");
+    let Ok(rd) = std::fs::read_dir(&tmp_dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0u64;
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// 数据根子目录布局兜底 (文档第 6 章)。生产由 ops/bootstrap-host.sh 建,
@@ -102,8 +148,9 @@ fn ensure_data_root_layout(data_root: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// `yukipan thumbs rebuild`: 遍历图床指向, 补生成缺失缩略图并回填缺失的图片宽高与 EXIF 拍摄时间。
-pub async fn thumbs_rebuild() -> Result<(), CoreError> {
+/// `yukipan thumbs rebuild [--force]`: 遍历图床指向, 补生成缺失缩略图并回填图片宽高与 EXIF 拍摄时间。
+/// 加 `--force` 时强制重算所有缩略图与 EXIF 朝向宽高（适用于升级 EXIF 旋转修复后的存量图）。
+pub async fn thumbs_rebuild(force: bool) -> Result<(), CoreError> {
     let config = Config::load(config_path())?;
     let pool = yukipan_db::connect(&config.database_url).await?;
     yukipan_db::migrate(&pool).await?;
@@ -114,14 +161,14 @@ pub async fn thumbs_rebuild() -> Result<(), CoreError> {
     let (mut generated, mut skipped, mut failed, mut probed) = (0u64, 0u64, 0u64, 0u64);
     for (i, (id, public_name, sha256, width, taken_at)) in refs.into_iter().enumerate() {
         let blob_path = blobs.blob_file_path(&sha256);
-        if width.is_none() || taken_at.is_none() {
+        if force || width.is_none() || taken_at.is_none() {
             let p = yukipan_store::probe_image_meta(&blob_path).await;
             if p.width.is_some() || p.taken_at.is_some() {
                 let _ = store.update_image_probe(id, p.width, p.height, p.taken_at).await;
                 probed += 1;
             }
         }
-        if blobs.thumb_url(&public_name).is_some() {
+        if !force && blobs.thumb_url(&public_name).is_some() {
             skipped += 1;
             continue;
         }
@@ -134,8 +181,106 @@ pub async fn thumbs_rebuild() -> Result<(), CoreError> {
         println!("[{}/{total}] {public_name}: {}", i + 1, if ok { "已生成" } else { "失败 (跳过)" });
     }
     println!(
-        "缩略图重建完成: 共 {total}, 新生成 {generated}, 已存在跳过 {skipped}, 失败 {failed}, 元数据回填 {probed}"
+        "缩略图重建完成 (force={force}): 共 {total}, 新生成 {generated}, 已存在跳过 {skipped}, 失败 {failed}, 元数据回填 {probed}"
     );
+    Ok(())
+}
+
+/// `yukipan gc`: 回收滞留 `tmp/` 残留、数据库无引用 blob、磁盘孤儿 blob 与失效私有缩略图缓存。
+pub async fn gc() -> Result<(), CoreError> {
+    let config = Config::load(config_path())?;
+    let pool = yukipan_db::connect(&config.database_url).await?;
+    yukipan_db::migrate(&pool).await?;
+    let store = Store::new(pool.clone());
+    let blobs = BlobStore::new(pool, &config.data_root);
+
+    let tmp_removed = cleanup_stale_tmp(&config.data_root, std::time::Duration::from_secs(3600));
+    let sess_removed = store.sweep_expired_sessions().await?;
+    let db_blobs_purged = blobs.purge_unreferenced_blobs().await?;
+    let live_hashes = blobs.list_all_blob_hashes().await?;
+
+    // 扫描 blobs/{aa}/{sha256} 清理库中已无记录的磁盘孤儿文件
+    let mut orphan_disk_blobs = 0u64;
+    let now = std::time::SystemTime::now();
+    if let Ok(shards) = std::fs::read_dir(config.data_root.join("blobs")) {
+        for shard in shards.flatten() {
+            if !shard.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(shard.path()) {
+                for f in files.flatten() {
+                    if !f.file_type().is_ok_and(|t| t.is_file()) {
+                        continue;
+                    }
+                    let name = f.file_name().to_string_lossy().to_string();
+                    if name.starts_with(".ingest-") {
+                        let stale = f
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|m| now.duration_since(m).ok())
+                            .is_some_and(|age| age.as_secs() >= 3600);
+                        if stale && std::fs::remove_file(f.path()).is_ok() {
+                            orphan_disk_blobs += 1;
+                        }
+                        continue;
+                    }
+                    if !live_hashes.contains(&name) && std::fs::remove_file(f.path()).is_ok() {
+                        orphan_disk_blobs += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 扫描 thumbs_cache/{aa}/{sha256}.webp 清理孤儿私有缩略图
+    let mut orphan_thumbs = 0u64;
+    if let Ok(shards) = std::fs::read_dir(config.data_root.join("thumbs_cache")) {
+        for shard in shards.flatten() {
+            if !shard.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(shard.path()) {
+                for f in files.flatten() {
+                    if !f.file_type().is_ok_and(|t| t.is_file()) {
+                        continue;
+                    }
+                    let name = f.file_name().to_string_lossy().to_string();
+                    let sha = name.strip_suffix(".webp").unwrap_or(&name);
+                    if !live_hashes.contains(sha) && std::fs::remove_file(f.path()).is_ok() {
+                        orphan_thumbs += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    println!(
+        "GC 完成: 滞留 tmp={tmp_removed}, 过期会话={sess_removed}, 无引用 DB blob={db_blobs_purged}, 磁盘孤儿 blob={orphan_disk_blobs}, 孤儿私有缩略图={orphan_thumbs}"
+    );
+    Ok(())
+}
+
+/// `yukipan quota reconcile`: 根据三张指向表重算全部用户的用量账本并修复漂移。
+pub async fn quota_reconcile() -> Result<(), CoreError> {
+    let config = Config::load(config_path())?;
+    let pool = yukipan_db::connect(&config.database_url).await?;
+    yukipan_db::migrate(&pool).await?;
+    let store = Store::new(pool);
+    let reports = store.reconcile_usage().await?;
+    for r in &reports {
+        println!(
+            "{}: private {} -> {}, images {} -> {}, guest {} -> {}",
+            r.username,
+            r.private_before,
+            r.private_after,
+            r.images_before,
+            r.images_after,
+            r.guest_before,
+            r.guest_after
+        );
+    }
+    println!("配额账本对账完成: 共校准 {} 个用户", reports.len());
     Ok(())
 }
 
@@ -154,6 +299,44 @@ pub async fn user_add(username: &str) -> Result<(), CoreError> {
     }
     store.create_user(username, &password).await?;
     println!("用户 {username} 已创建");
+    Ok(())
+}
+
+/// `yukipan user passwd <用户名>`: 交互式重置指定用户密码并清空其所有旧会话。
+pub async fn user_passwd(username: &str) -> Result<(), CoreError> {
+    let config = Config::load(config_path())?;
+    let pool = yukipan_db::connect(&config.database_url).await?;
+    yukipan_db::migrate(&pool).await?;
+    let store = Store::new(pool);
+    let password = rpassword::prompt_password("新密码: ")?;
+    if password.is_empty() {
+        return Err(CoreError::EmptyPassword);
+    }
+    let confirm = rpassword::prompt_password("确认新密码: ")?;
+    if password != confirm {
+        return Err(CoreError::PasswordMismatch);
+    }
+    let found = store.set_password_by_username(username, &password).await?;
+    if !found {
+        return Err(CoreError::UserNotFound(username.to_string()));
+    }
+    println!("用户 {username} 密码已重置，所有旧会话已失效");
+    Ok(())
+}
+
+/// `yukipan user list`: 列出库内全部用户。
+pub async fn user_list() -> Result<(), CoreError> {
+    let config = Config::load(config_path())?;
+    let pool = yukipan_db::connect(&config.database_url).await?;
+    let store = Store::new(pool);
+    let users = store.list_users().await?;
+    if users.is_empty() {
+        println!("暂无用户");
+        return Ok(());
+    }
+    for (u, created_at) in users {
+        println!("{}\t{}\t{}", u.id, u.username, created_at.to_rfc3339());
+    }
     Ok(())
 }
 

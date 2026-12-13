@@ -18,7 +18,15 @@ PG_VERSION=17.10.0
 JAR_URL="https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/$PG_VERSION/embedded-postgres-binaries-linux-amd64-$PG_VERSION.jar"
 
 running() {
-  [ -f "$DATA_DIR/postmaster.pid" ]
+  if [ -f "$DATA_DIR/postmaster.pid" ]; then
+    local pid
+    pid="$(head -1 "$DATA_DIR/postmaster.pid" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$DATA_DIR/postmaster.pid"
+  fi
+  return 1
 }
 
 case "${1:-}" in
@@ -55,7 +63,7 @@ case "${1:-}" in
       -o "-p $PORT -k $SOCK_DIR -c listen_addresses=127.0.0.1" \
       start
     # 便携包只有服务端二进制, 客户端用系统 psql (postgresql-libs)
-    if ! psql -h 127.0.0.1 -p "$PORT" -U yukipan -d postgres -lqtA | grep -qx yukipan; then
+    if ! psql -h 127.0.0.1 -p "$PORT" -U yukipan -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = 'yukipan'" | grep -qx '1'; then
       psql -h 127.0.0.1 -p "$PORT" -U yukipan -d postgres -c "CREATE DATABASE yukipan"
     fi
     echo "已启动: postgres://yukipan@127.0.0.1:$PORT/yukipan"

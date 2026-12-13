@@ -38,15 +38,64 @@ String extOf(String name) {
 }
 
 const _imageExts = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif'};
-const _videoExts = {'mp4', 'webm'};
+const _videoExts = {'mp4', 'webm', 'mov', 'mkv'};
 const _textExts = {
-  'txt', 'md', 'json', 'log', 'csv', 'xml', 'yaml', 'yml',
-  'toml', 'ini', 'conf', 'js', 'css', 'html', 'svg', 'sh', 'dart', 'rs',
+  'txt', 'md', 'json', 'log', 'csv', 'xml', 'yaml', 'yml', 'toml', 'ini', 'conf', 'env',
+  'gitignore', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'vue', 'css', 'scss', 'less', 'html', 'svg',
+  'sh', 'bash', 'zsh', 'rs', 'py', 'dart', 'go', 'java', 'kt', 'kts', 'c', 'h', 'cpp', 'hpp',
+  'sql', 'gradle', 'properties', 'dockerfile', 'makefile', 'cmake', 'rb', 'php', 'swift',
 };
 
 bool isImageName(String name) => _imageExts.contains(extOf(name));
 bool isVideoName(String name) => _videoExts.contains(extOf(name));
+bool isPdfName(String name) => extOf(name) == 'pdf';
 bool isTextName(String name) => _textExts.contains(extOf(name));
+
+String sanitizeDownloadFilename(String raw) {
+  final base = raw
+      .split(RegExp(r'[/\\]'))
+      .last
+      .replaceAll(RegExp(r'[\x00-\x1f:*?"<>|]'), '_')
+      .trim();
+  if (base.isEmpty || base == '.' || base == '..') {
+    return 'yukipan_file';
+  }
+  return base;
+}
+
+String guessMimeType(String filename) {
+  switch (extOf(filename)) {
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'png':
+      return 'image/png';
+    case 'gif':
+      return 'image/gif';
+    case 'webp':
+      return 'image/webp';
+    case 'avif':
+      return 'image/avif';
+    case 'mp4':
+      return 'video/mp4';
+    case 'webm':
+      return 'video/webm';
+    case 'mov':
+      return 'video/quicktime';
+    case 'mkv':
+      return 'video/x-matroska';
+    case 'pdf':
+      return 'application/pdf';
+    case 'zip':
+      return 'application/zip';
+    case 'txt':
+    case 'md':
+    case 'log':
+      return 'text/plain';
+    default:
+      return 'application/octet-stream';
+  }
+}
 
 String joinPath(String dir, String name) => dir.isEmpty ? name : '$dir/$name';
 

@@ -133,6 +133,9 @@ class UploadResp {
 class AlbumView {
   final String id;
   final String name;
+  final String description;
+  final String? coverImageId;
+  final int sortOrder;
   final bool isDefault;
   final int imageCount;
   final String? coverUrl;
@@ -140,6 +143,9 @@ class AlbumView {
   const AlbumView({
     required this.id,
     required this.name,
+    this.description = '',
+    this.coverImageId,
+    this.sortOrder = 0,
     required this.isDefault,
     required this.imageCount,
     required this.coverUrl,
@@ -148,6 +154,9 @@ class AlbumView {
   factory AlbumView.fromJson(Map<String, dynamic> j) => AlbumView(
         id: j['id'] as String,
         name: j['name'] as String,
+        description: (j['description'] as String?) ?? '',
+        coverImageId: j['cover_image_id'] as String?,
+        sortOrder: (j['sort_order'] as num?)?.toInt() ?? 0,
         isDefault: j['is_default'] as bool,
         imageCount: (j['image_count'] as num).toInt(),
         coverUrl: j['cover_url'] as String?,
@@ -156,6 +165,9 @@ class AlbumView {
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
+        'description': description,
+        'cover_image_id': coverImageId,
+        'sort_order': sortOrder,
         'is_default': isDefault,
         'image_count': imageCount,
         'cover_url': coverUrl,
@@ -627,4 +639,185 @@ class LocalUploadItem {
       sha256: sha256,
     );
   }
+}
+
+class SessionView {
+  final String id;
+  final String ipAddress;
+  final String userAgent;
+  final DateTime createdAt;
+  final DateTime lastSeenAt;
+  final DateTime expiresAt;
+  final bool isCurrent;
+
+  const SessionView({
+    required this.id,
+    required this.ipAddress,
+    required this.userAgent,
+    required this.createdAt,
+    required this.lastSeenAt,
+    required this.expiresAt,
+    required this.isCurrent,
+  });
+
+  factory SessionView.fromJson(Map<String, dynamic> j) => SessionView(
+        id: j['id'] as String,
+        ipAddress: (j['ip_address'] as String?) ?? '',
+        userAgent: (j['user_agent'] as String?) ?? '',
+        createdAt: DateTime.parse(j['created_at'] as String),
+        lastSeenAt: DateTime.parse(j['last_seen_at'] as String),
+        expiresAt: DateTime.parse(j['expires_at'] as String),
+        isCurrent: (j['is_current'] as bool?) ?? false,
+      );
+}
+
+class FsSearchHit {
+  final String path;
+  final String name;
+  final bool isDir;
+  final int size;
+  final DateTime? modified;
+
+  const FsSearchHit({
+    required this.path,
+    required this.name,
+    required this.isDir,
+    required this.size,
+    required this.modified,
+  });
+
+  factory FsSearchHit.fromJson(Map<String, dynamic> j) => FsSearchHit(
+        path: j['path'] as String,
+        name: j['name'] as String,
+        isDir: j['is_dir'] as bool,
+        size: (j['size'] as num).toInt(),
+        modified: j['modified'] != null
+            ? DateTime.tryParse(j['modified'] as String)
+            : null,
+      );
+}
+
+class GalleryShareRef {
+  final String id;
+  final String albumId;
+  final String albumName;
+  final String origName;
+
+  const GalleryShareRef({
+    required this.id,
+    required this.albumId,
+    required this.albumName,
+    required this.origName,
+  });
+
+  factory GalleryShareRef.fromJson(Map<String, dynamic> j) => GalleryShareRef(
+        id: j['id'] as String,
+        albumId: j['album_id'] as String,
+        albumName: j['album_name'] as String,
+        origName: j['orig_name'] as String,
+      );
+}
+
+class GuestShareRef {
+  final String id;
+  final String url;
+  final String origName;
+  final String? keyCode;
+  final String? keyNote;
+  final DateTime expiresAt;
+
+  const GuestShareRef({
+    required this.id,
+    required this.url,
+    required this.origName,
+    this.keyCode,
+    this.keyNote,
+    required this.expiresAt,
+  });
+
+  factory GuestShareRef.fromJson(Map<String, dynamic> j) => GuestShareRef(
+        id: j['id'] as String,
+        url: j['url'] as String,
+        origName: j['orig_name'] as String,
+        keyCode: j['key_code'] as String?,
+        keyNote: j['key_note'] as String?,
+        expiresAt: DateTime.parse(j['expires_at'] as String),
+      );
+}
+
+class FsInfoView {
+  final String path;
+  final String name;
+  final bool isDir;
+  final int size;
+  final int fileCount;
+  final int dirCount;
+  final DateTime? modified;
+  final String? sha256;
+  final List<GalleryShareRef> galleryShares;
+  final List<GuestShareRef> guestShares;
+
+  const FsInfoView({
+    required this.path,
+    required this.name,
+    required this.isDir,
+    required this.size,
+    required this.fileCount,
+    required this.dirCount,
+    this.modified,
+    this.sha256,
+    this.galleryShares = const [],
+    this.guestShares = const [],
+  });
+
+  factory FsInfoView.fromJson(Map<String, dynamic> j) => FsInfoView(
+        path: j['path'] as String,
+        name: j['name'] as String,
+        isDir: j['is_dir'] as bool,
+        size: (j['size'] as num).toInt(),
+        fileCount: (j['file_count'] as num).toInt(),
+        dirCount: (j['dir_count'] as num).toInt(),
+        modified: j['modified'] != null
+            ? DateTime.tryParse(j['modified'] as String)
+            : null,
+        sha256: j['sha256'] as String?,
+        galleryShares: ((j['gallery_shares'] as List?) ?? const [])
+            .map((e) => GalleryShareRef.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        guestShares: ((j['guest_shares'] as List?) ?? const [])
+            .map((e) => GuestShareRef.fromJson(e as Map<String, dynamic>))
+            .toList(),
+      );
+}
+
+class GuestShareBatchResp {
+  final List<GuestUploadResp> items;
+  final List<String> skippedUnsupported;
+  final List<String> skippedTooLarge;
+  final String? keyId;
+  final String? keyCode;
+  final String? keyNote;
+
+  const GuestShareBatchResp({
+    required this.items,
+    this.skippedUnsupported = const [],
+    this.skippedTooLarge = const [],
+    this.keyId,
+    this.keyCode,
+    this.keyNote,
+  });
+
+  factory GuestShareBatchResp.fromJson(Map<String, dynamic> j) =>
+      GuestShareBatchResp(
+        items: ((j['items'] as List?) ?? const [])
+            .map((e) => GuestUploadResp.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        skippedUnsupported:
+            ((j['skipped_unsupported'] as List?) ?? const []).cast<String>(),
+        skippedTooLarge:
+            ((j['skipped_too_large'] as List?) ?? const []).cast<String>(),
+        keyId: j['key_id'] as String?,
+        keyCode: j['key_code'] as String?,
+        keyNote: j['key_note'] as String?,
+      );
 }

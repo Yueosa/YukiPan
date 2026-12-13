@@ -5,6 +5,7 @@
 //! 防护 (文档第 5 章): 所有 path 过 LogicalPath, 响应不含真实磁盘路径,
 //! 上传流式落 tmp 不整读内存。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use axum::Json;
@@ -19,7 +20,8 @@ use yukipan_fs::{DataRoot, LogicalPath};
 use yukipan_store::Space;
 
 use crate::auth::AuthUser;
-use crate::util::{content_length, internal_io, stream_to_tmp};
+use crate::util::{TempFileGuard, content_length, internal_io, sanitize_orig_name, stream_to_tmp};
+use crate::zip_stream::{ZipEntrySpec, dedup_archive_path, stream_zip_response};
 use tracing::{error, warn};
 use crate::error::ApiError;
 use crate::wire::Envelope;
@@ -90,6 +92,71 @@ pub struct FileQuery {
     /// dev 环境 (vite 无 nginx): 带 `?direct=1` 时后端直接流式回文件,
     /// 不回 X-Accel-Redirect。生产 nginx 出文件, 前端不带此参数。
     direct: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    q: String,
+    path: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SearchHit {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CopyReq {
+    from: String,
+    to: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct CopyResp {
+    pub copied_files: u64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct GalleryShareRef {
+    pub id: Uuid,
+    pub album_id: Uuid,
+    pub album_name: String,
+    pub orig_name: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct GuestShareRef {
+    pub id: Uuid,
+    pub url: String,
+    pub orig_name: String,
+    pub key_code: Option<String>,
+    pub key_note: Option<String>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct FsInfoResp {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub modified: Option<DateTime<Utc>>,
+    pub sha256: Option<String>,
+    pub gallery_shares: Vec<GalleryShareRef>,
+    pub guest_shares: Vec<GuestShareRef>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ZipReq {
+    paths: Vec<String>,
+    name: Option<String>,
 }
 
 /// `GET /api/fs/list?path=` — 不递归, 目录在前。
@@ -211,39 +278,33 @@ pub async fn upload(
     if let Some(len) = content_length(&headers) {
         state.store.check_quota(uid, Space::Private, len, limit).await?;
     }
+    state
+        .blobs
+        .check_disk_reserve(state.config.quota.reserve)?;
 
-    // 流式落 tmp (文档第 2 章: 上传不要把整文件读进后端内存)。
+    // 流式落 tmp (文档第 2 章: 上传不要把整文件读进后端内存); RAII 守卫确保任意路径/断连自动清理。
     let tmp_dir = state.blobs.data_root().join("tmp");
     std::fs::create_dir_all(&tmp_dir).map_err(internal_io)?;
-    let tmp = tmp_dir.join(Uuid::new_v4().to_string());
-    let filename = match stream_to_tmp(&mut mp, &tmp, None).await {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
-    let Some(filename) = filename else {
-        let _ = std::fs::remove_file(&tmp);
+    let mut tmp_guard = TempFileGuard::new(tmp_dir.join(Uuid::new_v4().to_string()));
+    let Some(filename) = stream_to_tmp(&mut mp, tmp_guard.path(), None).await? else {
         return Err(ApiError::bad_request("multipart 缺少 file 字段"));
     };
-    let logical = match join_logical(&dir, &filename) {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
+    let clean_name = sanitize_orig_name(&filename);
+    let logical = join_logical(&dir, &clean_name)?;
 
-    let resp = finish_upload(&state, uid, &tmp, &logical, q.sha256.as_deref(), limit).await;
-    if resp.is_err() {
-        // ingest 内部已清 tmp; 若失败发生在 ingest 之前 (配额闸), 这里补一刀。
-        let _ = std::fs::remove_file(&tmp);
-    } else {
-        state.events.emit("files", "upload");
-        state.events.emit("quota", "upload");
-    }
-    resp.map(|r| Json(Envelope::ok(r)))
+    let resp = finish_upload(
+        &state,
+        uid,
+        &tmp_guard.path().to_path_buf(),
+        &logical,
+        q.sha256.as_deref(),
+        limit,
+    )
+    .await?;
+    tmp_guard.disarm();
+    state.events.emit("files", "upload");
+    state.events.emit("quota", "upload");
+    Ok(Json(Envelope::ok(resp)))
 }
 
 /// `POST /api/fs/instant` `{ path, name, sha256, size }` — 秒传 (文档第 6 章):
@@ -301,28 +362,31 @@ pub async fn instant(
 }
 
 /// `GET /api/fs/download?path=` — 鉴权后内部重定向, 附件下载 (文档第 7 章)。
-/// `?direct=1` (仅 dev): 后端直接流式回文件体。
+/// `?direct=1` (仅 dev): 后端直接流式回文件体 (支持 HTTP Range)。
 pub async fn download(
     user: AuthUser,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
-    serve_file(&state, user.0.id, q.path.as_deref(), false, is_direct(&q)).await
+    serve_file(&state, user.0.id, q.path.as_deref(), false, is_direct(&q), &headers).await
 }
 
 /// `GET /api/fs/preview?path=` — 页内预览。Content-Type 按扩展名安全映射:
-/// 图片/pdf 给真类型, 其余 (含 html/svg/js) 一律 text/plain + nosniff,
-/// 浏览器只当文本看, 不当页面执行 (文档第 5 章)。
+/// 图片/视频/pdf 给真类型, 其余 (含 html/svg/js) 一律 text/plain + nosniff,
+/// 浏览器只当文本看, 不当页面执行 (文档第 5 章)。`?direct=1` 支持 HTTP Range 拖动播放。
 pub async fn preview(
     user: AuthUser,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
-    serve_file(&state, user.0.id, q.path.as_deref(), true, is_direct(&q)).await
+    serve_file(&state, user.0.id, q.path.as_deref(), true, is_direct(&q), &headers).await
 }
 
 /// `GET /api/fs/thumb?path=` — 私有图片轻量缩略图 (400px webp, 按 sha256 缓存共享)。
-/// 供 Web/App 文件列表与卡片网格秒开缩略图, 避免直接下载数 MB 原图。
+/// 供 Web/App 文件列表与卡片网格秒开缩略图, 缩略图不可生成时返回 404 由前端回退图标，
+/// 不再经 Rust 回退直出数 MB 原图。
 pub async fn thumb(
     user: AuthUser,
     State(state): State<AppState>,
@@ -336,35 +400,524 @@ pub async fn thumb(
     let Some((sha256, _)) = state.blobs.get_private_ref(uid, &path).await? else {
         return Err(ApiError::not_found("文件不存在"));
     };
-    if let Some(thumb_path) = state.blobs.ensure_private_thumb(&sha256).await {
-        let meta = std::fs::metadata(&thumb_path).map_err(internal_io)?;
-        let body = direct_body(&thumb_path, meta.len()).await?;
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "image/webp")
-            .header(header::CONTENT_LENGTH, meta.len())
-            .header(header::CACHE_CONTROL, "private, max-age=86400")
-            .header("X-Content-Type-Options", "nosniff")
-            .body(body)
-            .expect("响应构造失败"));
+    let Some(thumb_path) = state.blobs.ensure_private_thumb(&sha256).await else {
+        return Err(ApiError::not_found("该文件不支持缩略图"));
+    };
+    let meta = std::fs::metadata(&thumb_path).map_err(internal_io)?;
+    let body = direct_body_range(&thumb_path, 0, meta.len()).await?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/webp")
+        .header(header::CONTENT_LENGTH, meta.len())
+        .header(header::CACHE_CONTROL, "private, max-age=86400")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(body)
+        .expect("响应构造失败"))
+}
+
+/// `GET /api/fs/search?q=&path=` — 递归搜索私有文件与子目录（可选限定目录范围）。
+pub async fn search(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Envelope<Vec<SearchHit>>>, ApiError> {
+    let needle = q.q.trim();
+    if needle.is_empty() {
+        return Ok(Json(Envelope::ok(Vec::new())));
     }
-    // 缩略图不可生成 (如 avif) 时回退预览原图
-    serve_file(&state, uid, q.path.as_deref(), true, true).await
+    let uid = user.0.id;
+    let base = parse_path(q.path.as_deref())?;
+    let root = user_root(&state, uid)?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 200);
+    let prefix_opt = if base.is_root() {
+        None
+    } else {
+        Some(base.as_str())
+    };
+
+    // 1. 搜索目录名 (磁盘真源，上限 50 条防深树耗时)
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let needle_lower = needle.to_lowercase();
+    if let Ok(abs_base) = root.resolve_existing(&base) {
+        let mut dir_hits = Vec::new();
+        collect_matching_dirs(&abs_base, base.as_str(), &needle_lower, &mut dir_hits, 50, 0);
+        hits.extend(dir_hits);
+    }
+
+    // 2. 搜索文件 (private_refs 索引)
+    let refs = state
+        .blobs
+        .search_private_refs(uid, prefix_opt, needle, limit)
+        .await?;
+    for r in refs {
+        let name = r.path.rsplit('/').next().unwrap_or(&r.path).to_string();
+        let modified = LogicalPath::parse(&r.path)
+            .ok()
+            .and_then(|lp| root.resolve_existing(&lp).ok())
+            .and_then(|abs| std::fs::metadata(abs).ok())
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::from);
+        hits.push(SearchHit {
+            path: r.path,
+            name,
+            is_dir: false,
+            size: r.size,
+            modified,
+        });
+    }
+    Ok(Json(Envelope::ok(hits)))
+}
+
+fn collect_matching_dirs(
+    abs_dir: &std::path::Path,
+    logical_prefix: &str,
+    needle_lower: &str,
+    out: &mut Vec<SearchHit>,
+    cap: usize,
+    depth: usize,
+) {
+    if out.len() >= cap || depth > 16 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(abs_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if out.len() >= cap {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child_logical = if logical_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{logical_prefix}/{name}")
+        };
+        if name.to_lowercase().contains(needle_lower) {
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(DateTime::from);
+            out.push(SearchHit {
+                path: child_logical.clone(),
+                name,
+                is_dir: true,
+                size: 0,
+                modified,
+            });
+        }
+        collect_matching_dirs(&entry.path(), &child_logical, needle_lower, out, cap, depth + 1);
+    }
+}
+
+/// `POST /api/fs/copy` `{ from, to }` — 零字节 hardlink 复制文件或递归目录（记引用配额）。
+pub async fn copy_entry(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<CopyReq>,
+) -> Result<Json<Envelope<CopyResp>>, ApiError> {
+    let uid = user.0.id;
+    let from = LogicalPath::parse(&req.from)?;
+    let to = LogicalPath::parse(&req.to)?;
+    if from.is_root() || to.is_root() {
+        return Err(ApiError::bad_request("不能复制根目录"));
+    }
+    if from == to {
+        return Err(ApiError::conflict("目标路径与源路径相同"));
+    }
+    let root = user_root(&state, uid)?;
+    let abs_from = root.resolve_existing(&from)?;
+    let meta = std::fs::metadata(&abs_from).map_err(internal_io)?;
+    let limit = state.config.quota.private_limit;
+
+    if !meta.is_dir() {
+        let Some((sha256, size)) = state.blobs.get_private_ref(uid, &from).await? else {
+            return Err(ApiError::not_found("源文件不存在"));
+        };
+        state.store.check_quota(uid, Space::Private, size, limit).await?;
+        state
+            .store
+            .usage_add(uid, Space::Private, size, limit)
+            .await?;
+        if let Err(e) = root.link_file(&to, &state.blobs.blob_file_path(&sha256)) {
+            rollback_usage(&state, uid, size).await;
+            return Err(e.into());
+        }
+        if let Err(e) = state.blobs.add_private_ref(uid, &to, &sha256).await {
+            let _ = root.remove_entry(&to, false);
+            rollback_usage(&state, uid, size).await;
+            return Err(e.into());
+        }
+        state.events.emit("files", "copy");
+        state.events.emit("quota", "copy");
+        return Ok(Json(Envelope::ok(CopyResp { copied_files: 1 })));
+    }
+
+    // 防止把目录复制到自己内部
+    let from_prefix = format!("{from}/");
+    if to.as_str().starts_with(&from_prefix) {
+        return Err(ApiError::bad_request("不能将目录复制到自身内部"));
+    }
+
+    let refs = state.blobs.list_private_refs_under(uid, &from).await?;
+    let total_size: u64 = refs.iter().map(|r| r.size).sum();
+    if total_size > 0 {
+        state
+            .store
+            .check_quota(uid, Space::Private, total_size, limit)
+            .await?;
+    }
+
+    // 目标目录严格新建 (已存在报 409)
+    root.create_dir_strict(&to)?;
+
+    // 补建空子目录结构
+    let mut subdirs = Vec::new();
+    collect_relative_subdirs(&abs_from, "", &mut subdirs, 0);
+    for rel in subdirs {
+        let dst = LogicalPath::parse(&format!("{to}/{rel}"))?;
+        let _ = root.create_dir_all(&dst);
+    }
+
+    let mut copied = 0u64;
+    for r in refs {
+        let Some(rel) = r.path.strip_prefix(&from_prefix) else {
+            continue;
+        };
+        let dst = LogicalPath::parse(&format!("{to}/{rel}"))?;
+        if let Some(parent_str) = dst.as_str().rsplit_once('/').map(|(p, _)| p) {
+            let parent_lp = LogicalPath::parse(parent_str)?;
+            root.create_dir_all(&parent_lp)?;
+        }
+        state
+            .store
+            .usage_add(uid, Space::Private, r.size, limit)
+            .await?;
+        if let Err(e) = root.link_file(&dst, &state.blobs.blob_file_path(&r.sha256)) {
+            rollback_usage(&state, uid, r.size).await;
+            return Err(e.into());
+        }
+        if let Err(e) = state.blobs.add_private_ref(uid, &dst, &r.sha256).await {
+            let _ = root.remove_entry(&dst, false);
+            rollback_usage(&state, uid, r.size).await;
+            return Err(e.into());
+        }
+        copied += 1;
+    }
+    state.events.emit("files", "copy");
+    if copied > 0 {
+        state.events.emit("quota", "copy");
+    }
+    Ok(Json(Envelope::ok(CopyResp {
+        copied_files: copied,
+    })))
+}
+
+fn collect_relative_subdirs(
+    abs: &std::path::Path,
+    rel: &str,
+    out: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > 24 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(abs) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let next = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        out.push(next.clone());
+        collect_relative_subdirs(&entry.path(), &next, out, depth + 1);
+    }
+}
+
+/// `GET /api/fs/info?path=` — 返回文件/目录详细属性（SHA-256、目录递归统计、图床/访客已分享反查）。
+pub async fn info(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Envelope<FsInfoResp>>, ApiError> {
+    let uid = user.0.id;
+    let path = parse_path(q.path.as_deref())?;
+    let root = user_root(&state, uid)?;
+    let abs = root.resolve_existing(&path)?;
+    let meta = std::fs::metadata(&abs).map_err(internal_io)?;
+    let modified = meta.modified().ok().map(DateTime::from);
+    let name = if path.is_root() {
+        "/".to_string()
+    } else {
+        path.file_name().unwrap_or("").to_string()
+    };
+
+    if meta.is_dir() {
+        let mut size = 0u64;
+        let mut file_count = 0u64;
+        let mut dir_count = 0u64;
+        walk_dir_stats(&abs, &mut size, &mut file_count, &mut dir_count, 0);
+        return Ok(Json(Envelope::ok(FsInfoResp {
+            path: path.to_string(),
+            name,
+            is_dir: true,
+            size,
+            file_count,
+            dir_count,
+            modified,
+            sha256: None,
+            gallery_shares: Vec::new(),
+            guest_shares: Vec::new(),
+        })));
+    }
+
+    let (sha256, size) = match state.blobs.get_private_ref(uid, &path).await? {
+        Some((sha, sz)) => (Some(sha), sz),
+        None => (None, meta.len()),
+    };
+    let (gallery_shares, guest_shares) = if let Some(ref sha) = sha256 {
+        let gal = state
+            .store
+            .find_image_refs_by_sha256(uid, sha)
+            .await?
+            .into_iter()
+            .map(|(id, album_id, album_name, orig_name)| GalleryShareRef {
+                id,
+                album_id,
+                album_name,
+                orig_name,
+            })
+            .collect();
+        let gst = state
+            .blobs
+            .find_guest_refs_by_sha256(sha)
+            .await?
+            .into_iter()
+            .map(|g| GuestShareRef {
+                id: g.id,
+                url: format!("/public/guest/{}", g.public_name),
+                orig_name: g.orig_name,
+                key_code: g.key_code,
+                key_note: g.key_note,
+                expires_at: g.expires_at,
+            })
+            .collect();
+        (gal, gst)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(Json(Envelope::ok(FsInfoResp {
+        path: path.to_string(),
+        name,
+        is_dir: false,
+        size,
+        file_count: 1,
+        dir_count: 0,
+        modified,
+        sha256,
+        gallery_shares,
+        guest_shares,
+    })))
+}
+
+fn walk_dir_stats(
+    abs: &std::path::Path,
+    size: &mut u64,
+    files: &mut u64,
+    dirs: &mut u64,
+    depth: usize,
+) {
+    if depth > 24 || (*files + *dirs) >= 20_000 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(abs) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if (*files + *dirs) >= 20_000 {
+            break;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            *dirs += 1;
+            walk_dir_stats(&entry.path(), size, files, dirs, depth + 1);
+        } else if meta.is_file() {
+            *files += 1;
+            *size = size.saturating_add(meta.len());
+        }
+    }
+}
+
+/// `POST /api/fs/zip` `{ paths, name? }` — 流式打包下载选中的私有文件/目录为 ZIP。
+pub async fn download_zip(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ZipReq>,
+) -> Result<Response, ApiError> {
+    if req.paths.is_empty() {
+        return Err(ApiError::bad_request("请至少选择一个文件或目录"));
+    }
+    if req.paths.len() > 500 {
+        return Err(ApiError::bad_request("单次最多选择 500 项打包"));
+    }
+    const MAX_ZIP_FILES: usize = 2000;
+    let uid = user.0.id;
+    let root = user_root(&state, uid)?;
+
+    let mut seen = HashSet::new();
+    let mut entries: Vec<ZipEntrySpec> = Vec::new();
+    let mut single_label: Option<String> = None;
+
+    for raw in &req.paths {
+        let lp = LogicalPath::parse(raw)?;
+        let abs = root.resolve_existing(&lp)?;
+        let meta = std::fs::metadata(&abs).map_err(internal_io)?;
+        let label = lp.file_name().unwrap_or("yukipan").to_string();
+        if single_label.is_none() && req.paths.len() == 1 {
+            single_label = Some(label.clone());
+        }
+        if meta.is_dir() {
+            let base_prefix = if lp.is_root() {
+                String::new()
+            } else {
+                label
+            };
+            collect_zip_dir_entries(&abs, &base_prefix, &mut seen, &mut entries, MAX_ZIP_FILES, 0);
+        } else if meta.is_file() {
+            if entries.len() >= MAX_ZIP_FILES {
+                return Err(ApiError::bad_request(format!(
+                    "单次打包最多包含 {MAX_ZIP_FILES} 个文件"
+                )));
+            }
+            entries.push(ZipEntrySpec {
+                archive_path: dedup_archive_path(&label, &mut seen),
+                disk_path: abs,
+            });
+        }
+    }
+    if entries.is_empty() {
+        return Err(ApiError::bad_request("所选目录内没有可打包的文件"));
+    }
+    let raw_zip_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| single_label.map(|s| format!("{s}.zip")))
+        .unwrap_or_else(|| "yukipan-files.zip".to_string());
+    let zip_name = if raw_zip_name.to_ascii_lowercase().ends_with(".zip") {
+        sanitize_orig_name(&raw_zip_name)
+    } else {
+        format!("{}.zip", sanitize_orig_name(&raw_zip_name))
+    };
+    Ok(stream_zip_response(&zip_name, entries))
+}
+
+fn collect_zip_dir_entries(
+    abs_dir: &std::path::Path,
+    archive_prefix: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<ZipEntrySpec>,
+    cap: usize,
+    depth: usize,
+) {
+    if out.len() >= cap || depth > 24 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(abs_dir) else {
+        return;
+    };
+    let mut children: Vec<_> = rd.flatten().collect();
+    children.sort_by_key(|e| e.file_name());
+    for entry in children {
+        if out.len() >= cap {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let next = if archive_prefix.is_empty() {
+            name
+        } else {
+            format!("{archive_prefix}/{name}")
+        };
+        if ft.is_dir() {
+            collect_zip_dir_entries(&entry.path(), &next, seen, out, cap, depth + 1);
+        } else if ft.is_file() {
+            out.push(ZipEntrySpec {
+                archive_path: dedup_archive_path(&next, seen),
+                disk_path: entry.path(),
+            });
+        }
+    }
 }
 
 fn is_direct(q: &FileQuery) -> bool {
     q.direct.as_deref() == Some("1")
 }
 
+/// 解析单段 HTTP `Range: bytes=start-end` 头。
+fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let rest = header_val.trim().strip_prefix("bytes=")?;
+    // 仅处理单段 Range (多段不常见，交由常规处理或 416)
+    let part = rest.split(',').next()?.trim();
+    let (start_s, end_s) = part.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total - 1
+    } else {
+        end_s.parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
 /// download/preview 共用: 鉴权过 → X-Accel-Redirect 到 nginx 的 /protected/,
 /// body 由 nginx 直出, 不过后端内存 (文档第 2、8 章)。
-/// direct=1 时改走后端流式直出 (dev 无 nginx 场景), 分块经通道送出, 不整读内存。
+/// direct=1 时改走后端流式直出 (dev 无 nginx / App 后端直出场景), 支持 HTTP Range 分块断点续传与视频拖动。
 async fn serve_file(
     state: &AppState,
     uid: Uuid,
     raw_path: Option<&str>,
     inline: bool,
     direct: bool,
+    req_headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let path = parse_path(raw_path)?;
     if path.is_root() {
@@ -393,9 +946,28 @@ async fn serve_file(
         builder = builder.header("X-Content-Type-Options", "nosniff");
     }
     if direct {
-        let body = direct_body(&abs, meta.len()).await?;
+        let total = meta.len();
+        builder = builder.header(header::ACCEPT_RANGES, "bytes");
+        if let Some(range_raw) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            let Some((start, end)) = parse_byte_range(range_raw, total) else {
+                return Ok(Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                    .body(Body::empty())
+                    .expect("响应构造失败"));
+            };
+            let len = end - start + 1;
+            let body = direct_body_range(&abs, start, len).await?;
+            return Ok(builder
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                .header(header::CONTENT_LENGTH, len)
+                .body(body)
+                .expect("响应构造失败"));
+        }
+        let body = direct_body_range(&abs, 0, total).await?;
         return Ok(builder
-            .header(header::CONTENT_LENGTH, meta.len())
+            .header(header::CONTENT_LENGTH, total)
             .body(body)
             .expect("响应构造失败"));
     }
@@ -407,13 +979,19 @@ async fn serve_file(
         .expect("响应构造失败"))
 }
 
-/// direct 直出: tokio 分块读文件, 经有界通道喂给 Body (背压: 通道满则读盘挂起),
-/// 全程不整读内存。Receiver 实现 Stream, Body::from_stream 直接吃。
-async fn direct_body(abs: &PathBuf, size: u64) -> Result<Body, ApiError> {
+/// direct 直出: tokio seek + 分块读文件, 经有界通道喂给 Body (背压: 通道满则读盘挂起),
+/// 全程不整读内存。支持从指定字节偏移起读定长字节以支持 HTTP Range。
+async fn direct_body_range(abs: &PathBuf, offset: u64, size: u64) -> Result<Body, ApiError> {
+    use tokio::io::AsyncSeekExt;
     let mut file = tokio::fs::File::open(abs).await.map_err(|e| {
         error!("direct 打开文件失败: {e}");
         ApiError::Internal("内部错误".into())
     })?;
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .map_err(internal_io)?;
+    }
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(2);
     tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
@@ -491,7 +1069,7 @@ async fn finish_upload(
 }
 
 /// 每用户一个私有根, 首次访问懒建 (避免启动时扫用户表建目录)。
-fn user_root(state: &AppState, uid: Uuid) -> Result<DataRoot, ApiError> {
+pub(crate) fn user_root(state: &AppState, uid: Uuid) -> Result<DataRoot, ApiError> {
     let dir = state
         .blobs
         .data_root()
@@ -507,7 +1085,7 @@ fn parse_path(raw: Option<&str>) -> Result<LogicalPath, ApiError> {
 }
 
 /// 目录 + 单分量文件名 → 完整逻辑路径。名字含分隔符/`..` 一律拒。
-fn join_logical(dir: &LogicalPath, name: &str) -> Result<LogicalPath, ApiError> {
+pub(crate) fn join_logical(dir: &LogicalPath, name: &str) -> Result<LogicalPath, ApiError> {
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
         return Err(ApiError::bad_request("文件名不合法"));
     }
@@ -1011,5 +1589,38 @@ mod db_tests {
         // direct 值不是 1 也走 X-Accel
         let resp = call(&f.app, "GET", "/api/fs/download?path=big.txt&direct=0", Some(&c), None, Body::empty()).await;
         assert!(resp.headers().get("x-accel-redirect").is_some());
+
+        // direct Range 断点续传/视频拖动断言
+        let resp = f.app.clone().oneshot(
+            Request::get("/api/fs/preview?path=big.txt&direct=1")
+                .header("cookie", &c)
+                .header("range", "bytes=10-109")
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers().get("content-range").unwrap().to_str().unwrap(),
+            format!("bytes 10-109/{}", content.len())
+        );
+        let partial = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&partial[..], &content[10..110]);
+
+        // 搜索 + 零字节复制 + 属性反查 + 流式 ZIP 打包
+        let resp = call(&f.app, "POST", "/api/fs/copy", Some(&c), Some("application/json"), Body::from(r#"{"from":"big.txt","to":"big-copy.txt"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = call(&f.app, "GET", "/api/fs/search?q=big-copy", Some(&c), None, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert!(v["data"].as_array().unwrap().iter().any(|e| e["path"] == "big-copy.txt"));
+        let resp = call(&f.app, "GET", "/api/fs/info?path=big-copy.txt", Some(&c), None, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(v["data"]["size"], content.len());
+        assert!(v["data"]["sha256"].as_str().unwrap().len() == 64);
+        let resp = call(&f.app, "POST", "/api/fs/zip", Some(&c), Some("application/json"), Body::from(r#"{"paths":["big.txt","big-copy.txt"],"name":"pack"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let zip_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(zip_bytes.starts_with(b"PK\x03\x04"));
     }
 }

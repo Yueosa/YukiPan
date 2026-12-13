@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::extract::{ConnectInfo, FromRequestParts, Multipart};
 use axum::http::request::Parts;
@@ -50,6 +50,51 @@ pub fn client_ip(headers: &HeaderMap, connect_info: Option<SocketAddr>) -> IpAdd
         return addr.ip();
     }
     IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+}
+
+/// RAII 临时文件守卫：无论函数正常返回、提前报错还是被异步 cancel/drop，
+/// 只要未显式 disarm，落盘的 `tmp/` 临时文件一律自动清理，杜绝断连泄漏磁盘。
+pub struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 清洗用户上传的原始文件名：剥离路径目录分量与控制字符，防止下载时目录穿越。
+pub fn sanitize_orig_name(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .replace('\0', "")
+        .trim()
+        .to_string();
+    if base.is_empty() || base == "." || base == ".." {
+        "file".to_string()
+    } else {
+        base
+    }
 }
 
 /// 收 multipart 的 `file` 字段流式写进 tmp, 返回声明的文件名。

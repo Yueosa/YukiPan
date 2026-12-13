@@ -1,6 +1,6 @@
+import 'dart:async';
 import 'dart:io';
 
-import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
@@ -48,15 +48,21 @@ class UploadSummary {
   final int instant;
   final int skipped;
   final int failed;
+  final int enqueued;
 
   const UploadSummary({
-    required this.uploaded,
-    required this.instant,
-    required this.skipped,
-    required this.failed,
+    this.uploaded = 0,
+    this.instant = 0,
+    this.skipped = 0,
+    this.failed = 0,
+    this.enqueued = 0,
   });
 
   String describe() {
+    if (enqueued > 0) {
+      final skipNote = skipped > 0 ? '，跳过 $skipped 个' : '';
+      return '已加入后台上传队列 $enqueued 个$skipNote（3 路并发）';
+    }
     final parts = <String>['成功 $uploaded 个'];
     if (instant > 0) parts.add('其中秒传 $instant 个');
     if (skipped > 0) parts.add('跳过 $skipped 个');
@@ -76,8 +82,11 @@ class UploadPlanner {
   }) async {
     if (rawItems.isEmpty) return null;
     final progressNotifier = ValueNotifier<String>('正在检查目录与文件 (${rawItems.length} 个)…');
+    var cancelled = false;
     var dialogOpen = true;
-    _showPrecheckDialog(context, progressNotifier);
+    _showPrecheckDialog(context, progressNotifier, () {
+      cancelled = true;
+    });
 
     final api = appState.api;
     final dirCache = <String, Set<String>>{};
@@ -109,6 +118,7 @@ class UploadPlanner {
       }
 
       final baseExisting = await getDirNames(baseDir);
+      if (cancelled) return null;
       final rootFolders = rawItems
           .map((e) => e.rootFolder)
           .where((e) => e.isNotEmpty)
@@ -131,6 +141,7 @@ class UploadPlanner {
       final previewByDir = <String, Set<String>>{};
 
       for (var i = 0; i < rawItems.length; i++) {
+        if (cancelled) return null;
         final item = rawItems[i];
         final key = '$i:${item.relPath}';
         if (item.rootFolder.isNotEmpty && conflictedRoots.contains(item.rootFolder)) {
@@ -160,6 +171,7 @@ class UploadPlanner {
       // 3. 流式计算 SHA-256 并向后端查重（供提醒 + 秒传复用）
       final hashes = <String>[];
       for (var i = 0; i < rawItems.length; i++) {
+        if (cancelled) return null;
         final item = rawItems[i];
         progressNotifier.value = '正在计算校验和并查重 (${i + 1} / ${rawItems.length})…';
         if (item.size > 0 && item.sha256.isEmpty) {
@@ -167,8 +179,10 @@ class UploadPlanner {
         }
         if (item.sha256.isNotEmpty) hashes.add(item.sha256);
       }
+      if (cancelled) return null;
 
       final matches = hashes.isNotEmpty ? await api.checkBlobs(hashes) : const <String, ExistingBlobInfo>{};
+      if (cancelled) return null;
       for (var i = 0; i < rawItems.length; i++) {
         final item = rawItems[i];
         final key = '$i:${item.relPath}';
@@ -250,47 +264,35 @@ class UploadPlanner {
     }
     if (sortedDirs.isNotEmpty) onItemUploaded?.call();
 
-    var uploaded = 0;
-    var instant = 0;
-    var failed = 0;
-
-    for (final pItem in planned) {
+    final queueItems = planned.map((pItem) {
       final display = pItem.item.relDir.isEmpty
           ? pItem.finalName
           : '${pItem.item.relDir}/${pItem.finalName}';
-      final task = appState.addUploadTask(
+      return (
         displayName: display,
-        spaceLabel: '私有',
         size: pItem.item.size,
-      );
-      try {
-        var doneInstant = false;
-        if (appState.instantTry &&
-            pItem.item.size > 0 &&
-            pItem.item.sha256.isNotEmpty) {
-          try {
-            await api.instantFs(
-              dirPath: pItem.targetDir,
-              name: pItem.finalName,
-              sha256: pItem.item.sha256,
-              size: pItem.item.size,
-            );
-            task.phase = UploadTaskPhase.done;
-            task.progress = 1.0;
-            task.note = '秒传';
-            appState.notifyUploadUpdate();
-            uploaded++;
-            instant++;
-            doneInstant = true;
-            onItemUploaded?.call();
-          } on ApiException catch (e) {
-            if (e.status != 404) rethrow;
+        run: (UploadTask task) async {
+          if (appState.instantTry &&
+              pItem.item.size > 0 &&
+              pItem.item.sha256.isNotEmpty) {
+            try {
+              await api.instantFs(
+                dirPath: pItem.targetDir,
+                name: pItem.finalName,
+                sha256: pItem.item.sha256,
+                size: pItem.item.size,
+              );
+              task.phase = UploadTaskPhase.done;
+              task.progress = 1.0;
+              task.note = '秒传';
+              appState.notifyUploadUpdate();
+              onItemUploaded?.call();
+              return;
+            } on ApiException catch (e) {
+              if (e.status != 404) rethrow;
+            }
           }
-        }
-        if (!doneInstant) {
-          task.phase = UploadTaskPhase.uploading;
-          task.cancelToken = CancelToken();
-          appState.notifyUploadUpdate();
+          if (task.cancelled) return;
           await api.uploadFs(
             dirPath: pItem.targetDir,
             localPath: pItem.item.localPath,
@@ -304,36 +306,30 @@ class UploadPlanner {
               }
             },
           );
-          task.phase = UploadTaskPhase.done;
-          task.progress = 1.0;
           if (pItem.finalName != pItem.item.name) {
             task.note = '改名为 ${pItem.finalName}';
           }
-          appState.notifyUploadUpdate();
-          uploaded++;
           onItemUploaded?.call();
-        }
-      } catch (e) {
-        task.phase = UploadTaskPhase.error;
-        task.error = task.cancelled ? '已取消' : e.toString();
-        appState.notifyUploadUpdate();
-        failed++;
-      }
-    }
+        },
+      );
+    }).toList();
 
-    if (uploaded > 0 || sortedDirs.isNotEmpty) {
-      appState.bumpFilesRevision();
-    }
-    await appState.refreshQuota();
+    appState.enqueueUploadTasks(
+      spaceLabel: '私有',
+      items: queueItems,
+      onBatchDone: () {
+        appState.bumpFilesRevision();
+        unawaited(appState.refreshQuota());
+      },
+    );
+
     return UploadSummary(
-      uploaded: uploaded,
-      instant: instant,
       skipped: skipped,
-      failed: failed,
+      enqueued: queueItems.length,
     );
   }
 
-  /// 上传图片（单选/多选/本地相册文件夹）到公开图床：
+  /// 上传图片（单选/多选/本地相册文件夹）到公开图床（非阻塞入队 3 路并发）：
   /// - [createAlbumFromFolder]: true 时按文件夹名建新相册（若同名强制手动改名）
   /// - [newAlbumName]: 手动指定新建相册名（若同名强制手动改名）
   /// - [existingAlbumId]: 传到已有相册（null 表示默认相册）
@@ -345,6 +341,8 @@ class UploadPlanner {
     String? existingAlbumId,
     String? newAlbumName,
     List<String> tags = const [],
+    String? title,
+    String? description,
     VoidCallback? onItemUploaded,
   }) async {
     final validItems = <LocalUploadItem>[];
@@ -381,8 +379,11 @@ class UploadPlanner {
     }
 
     final progressNotifier = ValueNotifier<String>('正在预检相册与图片 (${validItems.length} 张)…');
+    var cancelled = false;
     var dialogOpen = true;
-    _showPrecheckDialog(context, progressNotifier);
+    _showPrecheckDialog(context, progressNotifier, () {
+      cancelled = true;
+    });
 
     final api = appState.api;
     final dirConflicts = <DirConflictItem>[];
@@ -395,6 +396,7 @@ class UploadPlanner {
 
     try {
       final albums = await api.listAlbums();
+      if (cancelled) return null;
       final albumNames = albums.map((a) => a.name).toSet();
       AlbumView? defaultAlbum;
       for (final a in albums) {
@@ -440,6 +442,7 @@ class UploadPlanner {
       final previewByGroup = <String, Set<String>>{};
 
       for (var i = 0; i < validItems.length; i++) {
+        if (cancelled) return null;
         final item = validItems[i];
         final key = '$i:${item.relPath}';
         final groupKey = (createAlbumFromFolder && item.rootFolder.isNotEmpty)
@@ -474,6 +477,7 @@ class UploadPlanner {
       // 3. 批量计算 SHA-256 并向后端查重
       final hashes = <String>[];
       for (var i = 0; i < validItems.length; i++) {
+        if (cancelled) return null;
         final item = validItems[i];
         progressNotifier.value = '正在计算图片校验和并查重 (${i + 1} / ${validItems.length})…';
         if (item.size > 0 && item.sha256.isEmpty) {
@@ -481,10 +485,12 @@ class UploadPlanner {
         }
         if (item.sha256.isNotEmpty) hashes.add(item.sha256);
       }
+      if (cancelled) return null;
 
       final matches = hashes.isNotEmpty
           ? await api.checkBlobs(hashes)
           : const <String, ExistingBlobInfo>{};
+      if (cancelled) return null;
       for (var i = 0; i < validItems.length; i++) {
         final item = validItems[i];
         final key = '$i:${item.relPath}';
@@ -568,64 +574,63 @@ class UploadPlanner {
     }
 
     if (planned.isEmpty) {
-      return UploadSummary(uploaded: 0, instant: 0, skipped: skipped, failed: 0);
+      return UploadSummary(skipped: skipped);
     }
 
+    // 先建好需要的新相册，再把所有图片推入 3 路并发后台队列
     final createdAlbumIds = <String, String>{};
-    var uploaded = 0;
-    var instant = 0;
-    var failed = 0;
-
     for (final pItem in planned) {
-      String? targetAlbumId =
-          (!createAlbumFromFolder && (newAlbumName == null || newAlbumName.trim().isEmpty))
+      if (pItem.createAlbumName.isNotEmpty &&
+          !createdAlbumIds.containsKey(pItem.createAlbumName)) {
+        final created = await api.createAlbum(pItem.createAlbumName);
+        createdAlbumIds[pItem.createAlbumName] = created.id;
+      }
+    }
+    if (createdAlbumIds.isNotEmpty) appState.bumpPhotosRevision();
+
+    final singleTitle = planned.length == 1 ? title : null;
+    final singleDesc = planned.length == 1 ? description : null;
+
+    final queueItems = planned.map((pItem) {
+      final targetAlbumId = pItem.createAlbumName.isNotEmpty
+          ? createdAlbumIds[pItem.createAlbumName]
+          : (!createAlbumFromFolder &&
+                  (newAlbumName == null || newAlbumName.trim().isEmpty))
               ? existingAlbumId
               : null;
-      if (pItem.createAlbumName.isNotEmpty) {
-        if (!createdAlbumIds.containsKey(pItem.createAlbumName)) {
-          final created = await api.createAlbum(pItem.createAlbumName);
-          createdAlbumIds[pItem.createAlbumName] = created.id;
-        }
-        targetAlbumId = createdAlbumIds[pItem.createAlbumName];
-      }
-
-      final task = appState.addUploadTask(
+      return (
         displayName: pItem.finalName,
-        spaceLabel: '图床',
         size: pItem.item.size,
-      );
-      try {
-        var doneInstant = false;
-        if (appState.instantTry && pItem.item.sha256.isNotEmpty) {
-          try {
-            await api.instantImage(
-              name: pItem.finalName,
-              sha256: pItem.item.sha256,
-              size: pItem.item.size,
-              albumId: targetAlbumId,
-              tags: tags.isEmpty ? null : tags,
-            );
-            task.phase = UploadTaskPhase.done;
-            task.progress = 1.0;
-            task.note = '秒传';
-            appState.notifyUploadUpdate();
-            uploaded++;
-            instant++;
-            doneInstant = true;
-            onItemUploaded?.call();
-          } on ApiException catch (e) {
-            if (e.status != 404) rethrow;
+        run: (UploadTask task) async {
+          if (appState.instantTry && pItem.item.sha256.isNotEmpty) {
+            try {
+              await api.instantImage(
+                name: pItem.finalName,
+                sha256: pItem.item.sha256,
+                size: pItem.item.size,
+                albumId: targetAlbumId,
+                tags: tags.isEmpty ? null : tags,
+                title: singleTitle,
+                description: singleDesc,
+              );
+              task.phase = UploadTaskPhase.done;
+              task.progress = 1.0;
+              task.note = '秒传';
+              appState.notifyUploadUpdate();
+              onItemUploaded?.call();
+              return;
+            } on ApiException catch (e) {
+              if (e.status != 404) rethrow;
+            }
           }
-        }
-        if (!doneInstant) {
-          task.phase = UploadTaskPhase.uploading;
-          task.cancelToken = CancelToken();
-          appState.notifyUploadUpdate();
+          if (task.cancelled) return;
           await api.uploadImage(
             localPath: pItem.item.localPath,
             filename: pItem.finalName,
             albumId: targetAlbumId,
             tags: tags.isEmpty ? null : tags,
+            title: singleTitle,
+            description: singleDesc,
             cancelToken: task.cancelToken,
             onProgress: (sent, total) {
               if (total > 0) {
@@ -634,38 +639,33 @@ class UploadPlanner {
               }
             },
           );
-          task.phase = UploadTaskPhase.done;
-          task.progress = 1.0;
           if (pItem.finalName != pItem.item.name) {
             task.note = '改名为 ${pItem.finalName}';
           }
-          appState.notifyUploadUpdate();
-          uploaded++;
           onItemUploaded?.call();
-        }
-      } catch (e) {
-        task.phase = UploadTaskPhase.error;
-        task.error = task.cancelled ? '已取消' : e.toString();
-        appState.notifyUploadUpdate();
-        failed++;
-      }
-    }
+        },
+      );
+    }).toList();
 
-    if (uploaded > 0 || createdAlbumIds.isNotEmpty) {
-      appState.bumpPhotosRevision();
-    }
-    await appState.refreshQuota();
+    appState.enqueueUploadTasks(
+      spaceLabel: '图床',
+      items: queueItems,
+      onBatchDone: () {
+        appState.bumpPhotosRevision();
+        unawaited(appState.refreshQuota());
+      },
+    );
+
     return UploadSummary(
-      uploaded: uploaded,
-      instant: instant,
       skipped: skipped,
-      failed: failed,
+      enqueued: queueItems.length,
     );
   }
 
   static void _showPrecheckDialog(
     BuildContext context,
     ValueNotifier<String> message,
+    VoidCallback onCancel,
   ) {
     showDialog<void>(
       context: context,
@@ -693,6 +693,12 @@ class UploadPlanner {
               ],
             ),
           ),
+          actions: [
+            TextButton(
+              onPressed: onCancel,
+              child: const Text('取消'),
+            ),
+          ],
         ),
       ),
     );

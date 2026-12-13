@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -206,5 +207,139 @@ void main() {
     await freshCache.clearPrivateData(server);
     expect(freshCache.getFsEntries(server, 'docs'), isNull);
     expect(freshCache.getAlbums(server)?.length, 1);
+  });
+
+  test('v0.3.0 models parse album metadata, sessions, fs info, and batch share', () {
+    final album = AlbumView.fromJson({
+      'id': 'alb1',
+      'name': '毕业旅行',
+      'description': '云南大理 2026',
+      'cover_image_id': 'img9',
+      'sort_order': -5,
+      'is_default': false,
+      'image_count': 12,
+      'cover_url': '/public/thumbs/9.webp',
+    });
+    expect(album.description, '云南大理 2026');
+    expect(album.coverImageId, 'img9');
+    expect(album.sortOrder, -5);
+
+    final legacyAlbum = AlbumView.fromJson({
+      'id': 'alb0',
+      'name': '默认',
+      'is_default': true,
+      'image_count': 0,
+      'cover_url': null,
+    });
+    expect(legacyAlbum.description, isEmpty);
+    expect(legacyAlbum.sortOrder, 0);
+
+    final sess = SessionView.fromJson({
+      'id': 's1',
+      'ip_address': '192.168.1.5',
+      'user_agent': 'YukiPan/0.3.0 Android',
+      'created_at': '2026-12-10T10:00:00Z',
+      'last_seen_at': '2026-12-10T11:00:00Z',
+      'expires_at': '2026-12-17T10:00:00Z',
+      'is_current': true,
+    });
+    expect(sess.isCurrent, isTrue);
+    expect(sess.ipAddress, '192.168.1.5');
+
+    final info = FsInfoView.fromJson({
+      'path': 'docs/report.pdf',
+      'name': 'report.pdf',
+      'is_dir': false,
+      'size': 4096,
+      'file_count': 1,
+      'dir_count': 0,
+      'modified': '2026-12-10T10:00:00Z',
+      'sha256': 'f' * 64,
+      'gallery_shares': [
+        {
+          'id': 'img1',
+          'album_id': 'a1',
+          'album_name': '归档',
+          'orig_name': 'report.pdf',
+        },
+      ],
+      'guest_shares': [
+        {
+          'id': 'g1',
+          'url': '/guest/tok/report.pdf',
+          'orig_name': 'report.pdf',
+          'key_code': 'ABCD1234',
+          'key_note': '审阅',
+          'expires_at': '2026-12-11T10:00:00Z',
+        },
+      ],
+    });
+    expect(info.galleryShares.single.albumName, '归档');
+    expect(info.guestShares.single.keyCode, 'ABCD1234');
+
+    final batch = GuestShareBatchResp.fromJson({
+      'items': [],
+      'skipped_unsupported': ['folder'],
+      'skipped_too_large': ['huge.iso'],
+      'key_id': 'k1',
+      'key_code': 'WXYZ5678',
+      'key_note': '批量',
+    });
+    expect(batch.skippedTooLarge, ['huge.iso']);
+    expect(batch.keyCode, 'WXYZ5678');
+  });
+
+  test('format helpers sanitize download names and recognize PDF/code types', () {
+    expect(sanitizeDownloadFilename('../../etc/passwd'), 'passwd');
+    expect(sanitizeDownloadFilename(r'a\b\photo:1*.png'), 'photo_1_.png');
+    expect(sanitizeDownloadFilename('..'), 'yukipan_file');
+    expect(isPdfName('paper.PDF'), isTrue);
+    expect(isTextName('main.rs'), isTrue);
+    expect(isTextName('app.tsx'), isTrue);
+    expect(isTextName('schema.sql'), isTrue);
+  });
+
+  test('AppState upload pool caps concurrency at 3 and supports retry', () async {
+    final state = AppState();
+    var running = 0;
+    var maxRunning = 0;
+    var failOnce = true;
+    final batchDone = Completer<void>();
+
+    state.enqueueUploadTasks(
+      spaceLabel: '私有',
+      items: List.generate(
+        5,
+        (i) => (
+          displayName: 'file_$i.bin',
+          size: 1024,
+          run: (UploadTask task) async {
+            running++;
+            if (running > maxRunning) maxRunning = running;
+            await Future<void>.delayed(const Duration(milliseconds: 25));
+            running--;
+            if (i == 2 && failOnce) {
+              failOnce = false;
+              throw Exception('simulated network blip');
+            }
+          },
+        ),
+      ),
+      onBatchDone: () {
+        if (!batchDone.isCompleted) batchDone.complete();
+      },
+    );
+
+    await batchDone.future.timeout(const Duration(seconds: 5));
+    expect(maxRunning, lessThanOrEqualTo(3));
+    expect(maxRunning, greaterThanOrEqualTo(2));
+    final failed = state.uploads.where((t) => t.phase == UploadTaskPhase.error).toList();
+    expect(failed.length, 1);
+    expect(failed.single.canRetry, isTrue);
+
+    state.retryUpload(failed.single);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(failed.single.phase, UploadTaskPhase.done);
+    expect(state.uploads.every((t) => t.phase == UploadTaskPhase.done), isTrue);
   });
 }

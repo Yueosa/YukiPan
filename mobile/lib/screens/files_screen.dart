@@ -1,14 +1,14 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
 import '../services/app_state.dart';
+import '../services/download_service.dart';
 import '../services/format.dart';
 import '../services/upload_planner.dart';
 import '../theme.dart';
@@ -20,6 +20,22 @@ import 'login_screen.dart';
 import 'phone_album_picker_screen.dart';
 
 const int _kMaxTextPreviewBytes = 2 * 1024 * 1024;
+
+const _kGuestTtlOptions = <(String, String)>[
+  ('30m', '30 分钟'),
+  ('1h', '1 小时'),
+  ('6h', '6 小时'),
+  ('24h', '24 小时'),
+  ('3d', '3 天'),
+  ('7d', '7 天'),
+];
+
+const _kFsSortOptions = <(String, String)>[
+  ('name', '按名称'),
+  ('modified', '按修改时间'),
+  ('size', '按文件大小'),
+  ('type', '按文件类型'),
+];
 
 class FilesScreen extends StatefulWidget {
   final AppState appState;
@@ -45,11 +61,46 @@ class _FilesScreenState extends State<FilesScreen> {
   final Set<String> _selected = {};
   bool _lastSelectionMode = false;
 
+  // 搜索与排序状态
+  final _searchCtrl = TextEditingController();
+  Timer? _searchTimer;
+  String _searchQuery = '';
+  bool _searching = false;
+  int _searchSeq = 0;
+  List<FsSearchHit> _searchHits = [];
+  String _sortBy = 'name';
+  bool _sortAsc = true;
+
   String? _lastUserId;
   String _lastBaseUrl = '';
   int _lastFilesRev = 0;
 
   bool get _selectionMode => _selected.isNotEmpty;
+
+  List<FsEntry> get _sortedEntries {
+    final list = List<FsEntry>.from(_entries);
+    list.sort((a, b) {
+      if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+      int cmp;
+      switch (_sortBy) {
+        case 'modified':
+          final ma = a.modified?.millisecondsSinceEpoch ?? 0;
+          final mb = b.modified?.millisecondsSinceEpoch ?? 0;
+          cmp = ma.compareTo(mb);
+        case 'size':
+          cmp = a.size.compareTo(b.size);
+        case 'type':
+          final ea = a.isDir ? '' : extOf(a.name);
+          final eb = b.isDir ? '' : extOf(b.name);
+          cmp = ea.compareTo(eb);
+          if (cmp == 0) cmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        default:
+          cmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      }
+      return _sortAsc ? cmp : -cmp;
+    });
+    return list;
+  }
 
   @override
   void initState() {
@@ -70,8 +121,118 @@ class _FilesScreenState extends State<FilesScreen> {
 
   @override
   void dispose() {
+    _searchTimer?.cancel();
+    _searchCtrl.dispose();
     widget.appState.removeListener(_onAuthChanged);
     super.dispose();
+  }
+
+  void _clearSearch() {
+    _searchTimer?.cancel();
+    _searchCtrl.clear();
+    if (_searchQuery.isNotEmpty || _searchHits.isNotEmpty || _searching) {
+      setState(() {
+        _searchQuery = '';
+        _searchHits = [];
+        _searching = false;
+      });
+    }
+  }
+
+  void _onSearchChanged(String raw) {
+    _searchTimer?.cancel();
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      setState(() {
+        _searchQuery = '';
+        _searchHits = [];
+        _searching = false;
+      });
+      return;
+    }
+    _searchTimer = Timer(const Duration(milliseconds: 250), () async {
+      if (!mounted) return;
+      final seq = ++_searchSeq;
+      setState(() {
+        _searchQuery = trimmed;
+        _searching = true;
+      });
+      try {
+        final hits = await widget.appState.api.searchFs(
+          trimmed,
+          path: _currentPath.isEmpty ? null : _currentPath,
+        );
+        if (!mounted || seq != _searchSeq) return;
+        setState(() {
+          _searchHits = hits;
+          _searching = false;
+        });
+      } catch (e) {
+        if (!mounted || seq != _searchSeq) return;
+        setState(() => _searching = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('搜索失败：$e')),
+        );
+      }
+    });
+  }
+
+  Future<void> _openSortSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: YukiColors.paperRaised,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (innerCtx, setSheet) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 14, 14, 8),
+                child: Row(
+                  children: [
+                    const Icon(Icons.sort_rounded, size: 19, color: YukiColors.red),
+                    const SizedBox(width: 8),
+                    const Text('排序方式',
+                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+                    const Spacer(),
+                    ChoiceChip(
+                      label: Text(_sortAsc ? '升序 ↑' : '降序 ↓'),
+                      selected: true,
+                      onSelected: (v) {
+                        setState(() => _sortAsc = !_sortAsc);
+                        setSheet(() {});
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(),
+              for (final (key, label) in _kFsSortOptions)
+                ListTile(
+                  title: Text(label),
+                  trailing: _sortBy == key
+                      ? const Icon(Icons.check_rounded, color: YukiColors.red)
+                      : null,
+                  onTap: () {
+                    setState(() {
+                      if (_sortBy == key) {
+                        _sortAsc = !_sortAsc;
+                      } else {
+                        _sortBy = key;
+                        _sortAsc = key == 'name' || key == 'type';
+                      }
+                    });
+                    Navigator.of(ctx).pop();
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _syncSelectionCallback() {
@@ -159,6 +320,7 @@ class _FilesScreenState extends State<FilesScreen> {
   }
 
   void _go(String path) {
+    _clearSearch();
     final cached =
         widget.appState.cache.getFsEntries(widget.appState.api.baseUrl, path);
     setState(() {
@@ -358,6 +520,14 @@ class _FilesScreenState extends State<FilesScreen> {
           content: Text(
             '上传到 ${targetDir.isEmpty ? '根目录' : '/$targetDir'}：${summary.describe()}',
           ),
+          action: summary.enqueued > 0
+              ? SnackBarAction(
+                  label: '查看队列',
+                  textColor: YukiColors.red,
+                  onPressed: () =>
+                      showUploadQueueSheet(context, widget.appState),
+                )
+              : null,
         ),
       );
     } catch (e) {
@@ -601,33 +771,146 @@ class _FilesScreenState extends State<FilesScreen> {
     }
   }
 
-  /// 分享私有文件到访客空间：支持「独立 24h 链接」「绑定已有命名密钥」「新建命名密钥并绑定」。
-  Future<void> _shareToGuest(FsEntry entry) async {
+  Future<void> _copyEntries(List<FsEntry> targets) async {
+    final singleDir = targets.length == 1 && targets.first.isDir
+        ? joinPath(_currentPath, targets.first.name)
+        : null;
+    final targetDir = await showCloudDirPicker(
+      context,
+      appState: widget.appState,
+      initialDir: _currentPath,
+      title: targets.length > 1 ? '复制 ${targets.length} 项到' : '复制到',
+      confirmLabel: '复制到此目录',
+      excludeDir: singleDir,
+    );
+    if (targetDir == null || !mounted) return;
+
+    Set<String> targetNames = <String>{};
+    if (targetDir == _currentPath) {
+      targetNames = _entries.map((e) => e.name).toSet();
+    } else {
+      try {
+        final existing = await widget.appState.api.listFs(targetDir);
+        targetNames = existing.map((e) => e.name).toSet();
+      } catch (_) {}
+    }
+
+    var copiedItems = 0;
+    var copiedFiles = 0;
+    for (final e in targets) {
+      final from = joinPath(_currentPath, e.name);
+      if (e.isDir && (targetDir == from || targetDir.startsWith('$from/'))) {
+        continue;
+      }
+      var destName = e.name;
+      if (targetDir == _currentPath || targetNames.contains(destName)) {
+        final dot = e.isDir ? -1 : destName.lastIndexOf('.');
+        final copySeed = dot > 0
+            ? '${destName.substring(0, dot)} (副本)${destName.substring(dot)}'
+            : '$destName (副本)';
+        destName = makeUniqueName(copySeed, targetNames);
+      } else {
+        targetNames.add(destName);
+      }
+      final to = joinPath(targetDir, destName);
+      try {
+        final n = await widget.appState.api.copyFs(from, to);
+        copiedItems++;
+        copiedFiles += n;
+      } catch (err) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('复制「${e.name}」失败：$err')),
+          );
+        }
+      }
+    }
+    if (mounted && copiedItems > 0) {
+      _clearSelection();
+      widget.appState.refreshQuota();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已复制 $copiedItems 项（零字节秒级克隆 $copiedFiles 个文件）'),
+        ),
+      );
+      if (targetDir == _currentPath) _refresh();
+    }
+  }
+
+  Future<void> _downloadZipEntries(List<FsEntry> targets) async {
+    if (targets.isEmpty) return;
+    final paths = targets.map((e) => joinPath(_currentPath, e.name)).toList();
+    final zipName = targets.length == 1
+        ? '${targets.first.name}.zip'
+        : '${_currentPath.isEmpty ? 'yukipan' : _currentPath.split('/').last}_${targets.length}项.zip';
+    try {
+      final saved = await DownloadService.downloadFsZip(
+        context: context,
+        api: widget.appState.api,
+        paths: paths,
+        zipName: zipName,
+      );
+      if (!mounted || saved == null) return;
+      _clearSelection();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('压缩包已保存：$saved')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('打包下载失败：$e')),
+      );
+    }
+  }
+
+  Future<void> _showPropertiesSheet(FsEntry entry) async {
     final fullPath = joinPath(_currentPath, entry.name);
-    await showDialog<void>(
+    await showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => _ShareToGuestDialog(
+      isScrollControlled: true,
+      backgroundColor: YukiColors.paperRaised,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) => _FsInfoSheet(
         appState: widget.appState,
         logicalPath: fullPath,
-        fileName: entry.name,
       ),
     );
   }
 
-  Future<void> _downloadEntry(FsEntry entry) async {
+  /// 分享私有文件到访客空间（支持单文件与多选批量）：支持「独立 24h 链接」「绑定已有命名密钥」「新建命名密钥并绑定」。
+  Future<void> _shareToGuest(List<FsEntry> targets) async {
+    final paths = targets.map((e) => joinPath(_currentPath, e.name)).toList();
+    final titleLabel = targets.length == 1
+        ? targets.first.name
+        : '${targets.length} 项（目录将自动展开文件）';
+    final shared = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => _ShareToGuestDialog(
+        appState: widget.appState,
+        paths: paths,
+        displayLabel: titleLabel,
+      ),
+    );
+    if (shared == true && mounted && targets.length > 1) {
+      _clearSelection();
+    }
+  }
+
+  Future<void> _downloadEntryAt(String fullPath, String name) async {
     try {
-      final dir = await getApplicationDocumentsDirectory();
-      final saveDir = Directory(p.join(dir.path, 'YukiPanDownloads'));
-      if (!await saveDir.exists()) await saveDir.create(recursive: true);
-      final savePath = p.join(saveDir.path, entry.name);
-      final url = widget.appState.api.fsFileUrl(
-        'download',
-        joinPath(_currentPath, entry.name),
+      final url = widget.appState.api.fsFileUrl('download', fullPath);
+      final saved = await DownloadService.downloadFile(
+        context: context,
+        api: widget.appState.api,
+        url: url,
+        filename: name,
+        saveToGallery: isImageName(name),
       );
-      await widget.appState.api.downloadUrlToFile(url, savePath);
-      if (!mounted) return;
+      if (!mounted || saved == null) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已下载到：$savePath')),
+        SnackBar(content: Text('已保存：$saved')),
       );
     } catch (e) {
       if (!mounted) return;
@@ -637,50 +920,45 @@ class _FilesScreenState extends State<FilesScreen> {
     }
   }
 
-  void _openPreview(FsEntry entry) {
-    final fullPath = joinPath(_currentPath, entry.name);
-    if (isImageName(entry.name)) {
+  Future<void> _downloadEntry(FsEntry entry) =>
+      _downloadEntryAt(joinPath(_currentPath, entry.name), entry.name);
+
+  Future<void> _openPreviewAt(
+    String fullPath,
+    String name,
+    int size, {
+    List<({String fullPath, String name})>? siblingImages,
+  }) async {
+    if (isImageName(name)) {
+      final items = siblingImages != null && siblingImages.isNotEmpty
+          ? siblingImages
+          : [(fullPath: fullPath, name: name)];
+      final idx = items.indexWhere((e) => e.fullPath == fullPath);
       Navigator.of(context).push(
         MaterialPageRoute(
-          builder: (ctx) => Scaffold(
-            backgroundColor: const Color(0xFF0E0D0C),
-            appBar: AppBar(
-              backgroundColor: const Color(0xFF0E0D0C),
-              foregroundColor: YukiColors.paper,
-              shape: const Border(),
-              title: Text(
-                entry.name,
-                style: const TextStyle(color: YukiColors.paper, fontSize: 15),
-              ),
-              actions: [
-                IconButton(
-                  icon: const Icon(Icons.download_rounded),
-                  onPressed: () => _downloadEntry(entry),
-                ),
-              ],
-            ),
-            body: InteractiveViewer(
-              maxScale: 4.5,
-              child: Center(
-                child: CachedNetworkImage(
-                  imageUrl: widget.appState.api.fsFileUrl('preview', fullPath),
-                  httpHeaders: widget.appState.api.authHeaders,
-                  fit: BoxFit.contain,
-                  placeholder: (c, u) =>
-                      const CircularProgressIndicator(color: YukiColors.red),
-                  errorWidget: (c, u, e) => const Icon(
-                    Icons.broken_image_outlined,
-                    color: YukiColors.muted,
-                    size: 48,
-                  ),
-                ),
-              ),
-            ),
+          builder: (ctx) => _PrivateImageLightboxScreen(
+            appState: widget.appState,
+            items: items,
+            initialIndex: idx >= 0 ? idx : 0,
           ),
         ),
       );
-    } else if (isTextName(entry.name)) {
-      if (entry.size > _kMaxTextPreviewBytes) {
+    } else if (isPdfName(name) || isVideoName(name)) {
+      try {
+        await DownloadService.downloadAndOpenNative(
+          context: context,
+          api: widget.appState.api,
+          url: widget.appState.api.fsFileUrl('preview', fullPath),
+          filename: name,
+        );
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('打开文件失败：$e')),
+        );
+      }
+    } else if (isTextName(name)) {
+      if (size > _kMaxTextPreviewBytes) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('文本文件超过 2MB，请点击菜单下载查看')),
         );
@@ -691,15 +969,31 @@ class _FilesScreenState extends State<FilesScreen> {
           builder: (ctx) => _TextPreviewScreen(
             appState: widget.appState,
             logicalPath: fullPath,
-            title: entry.name,
+            title: name,
           ),
         ),
       );
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('该文件类型暂不支持页内预览，请点击右侧菜单下载')),
+        SnackBar(
+          content: const Text('该文件类型暂不支持页内预览'),
+          action: SnackBarAction(
+            label: '直接下载',
+            textColor: YukiColors.red,
+            onPressed: () => _downloadEntryAt(fullPath, name),
+          ),
+        ),
       );
     }
+  }
+
+  void _openPreview(FsEntry entry) {
+    final fullPath = joinPath(_currentPath, entry.name);
+    final images = _sortedEntries
+        .where((e) => !e.isDir && isImageName(e.name))
+        .map((e) => (fullPath: joinPath(_currentPath, e.name), name: e.name))
+        .toList();
+    _openPreviewAt(fullPath, entry.name, entry.size, siblingImages: images);
   }
 
   void _handleEntryMenuAction(FsEntry e, String action) async {
@@ -709,6 +1003,10 @@ class _FilesScreenState extends State<FilesScreen> {
         _toggleSelect(e.name);
       case 'download':
         _downloadEntry(e);
+      case 'zip':
+        _downloadZipEntries([e]);
+      case 'info':
+        _showPropertiesSheet(e);
       case 'share_album':
         await showShareToAlbumDialog(
           context,
@@ -718,7 +1016,9 @@ class _FilesScreenState extends State<FilesScreen> {
           suggestedAlbumName: e.isDir ? e.name : null,
         );
       case 'share_guest':
-        _shareToGuest(e);
+        _shareToGuest([e]);
+      case 'copy':
+        _copyEntries([e]);
       case 'rename':
         _renameEntry(e);
       case 'move':
@@ -882,54 +1182,63 @@ class _FilesScreenState extends State<FilesScreen> {
             bottomNavigationBar: _selectionMode
                 ? SafeArea(
                     child: Container(
-                      height: 64,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 6),
                       decoration: const BoxDecoration(
                         color: YukiColors.paperRaised,
                         border: Border(top: BorderSide(color: YukiColors.soft)),
                       ),
                       child: Row(
                         children: [
-                          Expanded(
-                            child: FilledButton.icon(
-                              onPressed: () async {
-                                final paths = selectedEntries
-                                    .map((e) => joinPath(_currentPath, e.name))
-                                    .toList();
-                                final singleDir = selectedEntries.length == 1 &&
-                                    selectedEntries.first.isDir;
-                                final ok = await showShareToAlbumDialog(
-                                  context,
-                                  appState: widget.appState,
-                                  paths: paths,
-                                  isSingleFile: selectedEntries.length == 1 &&
-                                      !selectedEntries.first.isDir,
-                                  suggestedAlbumName:
-                                      singleDir ? selectedEntries.first.name : null,
-                                );
-                                if (ok == true && mounted) {
-                                  _clearSelection();
-                                }
-                              },
-                              icon: const Icon(Icons.photo_library_outlined, size: 17),
-                              label: const Text('分享相册', overflow: TextOverflow.ellipsis),
-                            ),
+                          _SelectionBarBtn(
+                            icon: Icons.photo_library_outlined,
+                            label: '图床',
+                            onTap: () async {
+                              final paths = selectedEntries
+                                  .map((e) => joinPath(_currentPath, e.name))
+                                  .toList();
+                              final singleDir = selectedEntries.length == 1 &&
+                                  selectedEntries.first.isDir;
+                              final ok = await showShareToAlbumDialog(
+                                context,
+                                appState: widget.appState,
+                                paths: paths,
+                                isSingleFile: selectedEntries.length == 1 &&
+                                    !selectedEntries.first.isDir,
+                                suggestedAlbumName: singleDir
+                                    ? selectedEntries.first.name
+                                    : null,
+                              );
+                              if (ok == true && mounted) {
+                                _clearSelection();
+                              }
+                            },
                           ),
-                          const SizedBox(width: 8),
-                          OutlinedButton.icon(
-                            onPressed: () => _moveEntries(selectedEntries),
-                            icon: const Icon(Icons.drive_file_move_outlined, size: 17),
-                            label: const Text('移动'),
+                          _SelectionBarBtn(
+                            icon: Icons.vpn_key_outlined,
+                            label: '访客',
+                            onTap: () => _shareToGuest(selectedEntries),
                           ),
-                          const SizedBox(width: 8),
-                          OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: YukiColors.red,
-                              side: const BorderSide(color: YukiColors.red),
-                            ),
-                            onPressed: () => _deleteEntries(selectedEntries),
-                            icon: const Icon(Icons.delete_outline, size: 17),
-                            label: const Text('删除'),
+                          _SelectionBarBtn(
+                            icon: Icons.archive_outlined,
+                            label: '打包',
+                            onTap: () => _downloadZipEntries(selectedEntries),
+                          ),
+                          _SelectionBarBtn(
+                            icon: Icons.content_copy_rounded,
+                            label: '复制',
+                            onTap: () => _copyEntries(selectedEntries),
+                          ),
+                          _SelectionBarBtn(
+                            icon: Icons.drive_file_move_outlined,
+                            label: '移动',
+                            onTap: () => _moveEntries(selectedEntries),
+                          ),
+                          _SelectionBarBtn(
+                            icon: Icons.delete_outline,
+                            label: '删除',
+                            color: YukiColors.red,
+                            onTap: () => _deleteEntries(selectedEntries),
                           ),
                         ],
                       ),
@@ -1023,13 +1332,102 @@ class _FilesScreenState extends State<FilesScreen> {
                     ],
                   ),
                 ),
-                if (_loading && _entries.isNotEmpty)
+                // 搜索与排序栏
+                Container(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                  decoration: const BoxDecoration(
+                    color: YukiColors.paper,
+                    border: Border(bottom: BorderSide(color: YukiColors.softer)),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 36,
+                          child: TextField(
+                            controller: _searchCtrl,
+                            onChanged: _onSearchChanged,
+                            style: const TextStyle(fontSize: 13),
+                            decoration: InputDecoration(
+                              hintText: _currentPath.isEmpty
+                                  ? '递归搜索全部私有文件…'
+                                  : '在当前目录及子目录中搜索…',
+                              hintStyle: const TextStyle(
+                                  fontSize: 12.5, color: YukiColors.muted),
+                              prefixIcon: const Icon(Icons.search_rounded,
+                                  size: 17, color: YukiColors.muted),
+                              suffixIcon: _searchCtrl.text.isNotEmpty ||
+                                      _searchQuery.isNotEmpty
+                                  ? IconButton(
+                                      icon: const Icon(Icons.close_rounded,
+                                          size: 16),
+                                      onPressed: _clearSearch,
+                                    )
+                                  : null,
+                              filled: true,
+                              fillColor: YukiColors.paperRaised,
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 0),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(9),
+                                borderSide:
+                                    const BorderSide(color: YukiColors.soft),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(9),
+                                borderSide:
+                                    const BorderSide(color: YukiColors.soft),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Tooltip(
+                        message: '排序',
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(9),
+                          onTap: _openSortSheet,
+                          child: Container(
+                            height: 36,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            decoration: BoxDecoration(
+                              color: YukiColors.paperRaised,
+                              borderRadius: BorderRadius.circular(9),
+                              border: Border.all(color: YukiColors.soft),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.sort_rounded,
+                                    size: 17, color: YukiColors.ink),
+                                const SizedBox(width: 2),
+                                Text(
+                                  _sortAsc ? '↑' : '↓',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if ((_loading && _entries.isNotEmpty) || _searching)
                   const LinearProgressIndicator(
                     minHeight: 2,
                     backgroundColor: Colors.transparent,
                     valueColor: AlwaysStoppedAnimation(YukiColors.red),
                   ),
-                Expanded(child: _buildBody(cardMode)),
+                Expanded(
+                  child: _searchQuery.isNotEmpty
+                      ? _buildSearchResults()
+                      : _buildBody(cardMode),
+                ),
               ],
             ),
           ),
@@ -1038,7 +1436,94 @@ class _FilesScreenState extends State<FilesScreen> {
     );
   }
 
+  Widget _buildSearchResults() {
+    if (_searching && _searchHits.isEmpty) {
+      return const Center(
+          child: CircularProgressIndicator(color: YukiColors.red));
+    }
+    if (_searchHits.isEmpty) {
+      return Center(
+        child: Text(
+          '没有找到包含「$_searchQuery」的文件或目录',
+          style: const TextStyle(color: YukiColors.muted),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 96),
+      itemCount: _searchHits.length,
+      separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
+      itemBuilder: (ctx, i) {
+        final hit = _searchHits[i];
+        final dir = parentPath(hit.path);
+        return Card(
+          color: YukiColors.paperRaised,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () {
+              if (hit.isDir) {
+                _go(hit.path);
+              } else {
+                _openPreviewAt(hit.path, hit.name, hit.size);
+              }
+            },
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
+              child: Row(
+                children: [
+                  Icon(
+                    hit.isDir
+                        ? Icons.folder_rounded
+                        : isPdfName(hit.name)
+                            ? Icons.picture_as_pdf_outlined
+                            : isImageName(hit.name)
+                                ? Icons.image_outlined
+                                : Icons.insert_drive_file_outlined,
+                    color: hit.isDir ? YukiColors.red : YukiColors.muted,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          hit.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w700, fontSize: 13.5),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '/${dir.isEmpty ? '' : '$dir/'} · ${hit.isDir ? '目录' : fmtBytes(hit.size)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 11,
+                            color: YukiColors.muted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '定位所在目录',
+                    icon: const Icon(Icons.folder_open_outlined,
+                        size: 19, color: YukiColors.blue),
+                    onPressed: () => _go(hit.isDir ? hit.path : dir),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildBody(bool cardMode) {
+    final sorted = _sortedEntries;
     if (_loading && _entries.isEmpty) {
       return const Center(child: CircularProgressIndicator(color: YukiColors.red));
     }
@@ -1086,8 +1571,8 @@ class _FilesScreenState extends State<FilesScreen> {
             crossAxisSpacing: 10,
             childAspectRatio: 0.92,
           ),
-          itemCount: _entries.length,
-          itemBuilder: (ctx, i) => _buildCardTile(_entries[i]),
+          itemCount: sorted.length,
+          itemBuilder: (ctx, i) => _buildCardTile(sorted[i]),
         ),
       );
     }
@@ -1096,9 +1581,9 @@ class _FilesScreenState extends State<FilesScreen> {
       onRefresh: _refresh,
       child: ListView.separated(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 96),
-        itemCount: _entries.length,
+        itemCount: sorted.length,
         separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
-        itemBuilder: (ctx, i) => _buildListTile(_entries[i]),
+        itemBuilder: (ctx, i) => _buildListTile(sorted[i]),
       ),
     );
   }
@@ -1303,6 +1788,7 @@ class _FilesScreenState extends State<FilesScreen> {
   IconData _iconFor(FsEntry e) {
     if (e.isDir) return Icons.folder_rounded;
     if (isImageName(e.name)) return Icons.image_outlined;
+    if (isPdfName(e.name)) return Icons.picture_as_pdf_outlined;
     if (isVideoName(e.name)) return Icons.movie_outlined;
     if (isTextName(e.name)) return Icons.description_outlined;
     return Icons.insert_drive_file_outlined;
@@ -1369,13 +1855,17 @@ class _FilesScreenState extends State<FilesScreen> {
       onSelected: (v) => _handleEntryMenuAction(e, v),
       itemBuilder: (ctx) => [
         const PopupMenuItem(value: 'select', child: Text('多选')),
-        if (!e.isDir) const PopupMenuItem(value: 'download', child: Text('下载')),
+        const PopupMenuItem(value: 'info', child: Text('属性与分享状态')),
+        if (!e.isDir)
+          const PopupMenuItem(value: 'download', child: Text('下载'))
+        else
+          const PopupMenuItem(value: 'zip', child: Text('打包下载 ZIP')),
         if (e.isDir)
           const PopupMenuItem(value: 'share_album', child: Text('整目录分享到图床相册'))
         else if (isImageName(e.name))
           const PopupMenuItem(value: 'share_album', child: Text('分享到图床相册')),
-        if (!e.isDir)
-          const PopupMenuItem(value: 'share_guest', child: Text('分享到访客空间 / 绑定密钥')),
+        const PopupMenuItem(value: 'share_guest', child: Text('分享到访客空间 / 绑定密钥')),
+        const PopupMenuItem(value: 'copy', child: Text('复制到…')),
         const PopupMenuItem(value: 'rename', child: Text('重命名')),
         const PopupMenuItem(value: 'move', child: Text('移动到…')),
         const PopupMenuItem(
@@ -1387,17 +1877,530 @@ class _FilesScreenState extends State<FilesScreen> {
   }
 }
 
+class _SelectionBarBtn extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final Color? color;
+
+  const _SelectionBarBtn({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.color,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = color ?? YukiColors.ink;
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 19, color: c),
+              const SizedBox(height: 2),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  color: c,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PrivateImageLightboxScreen extends StatefulWidget {
+  final AppState appState;
+  final List<({String fullPath, String name})> items;
+  final int initialIndex;
+
+  const _PrivateImageLightboxScreen({
+    required this.appState,
+    required this.items,
+    required this.initialIndex,
+  });
+
+  @override
+  State<_PrivateImageLightboxScreen> createState() =>
+      _PrivateImageLightboxScreenState();
+}
+
+class _PrivateImageLightboxScreenState
+    extends State<_PrivateImageLightboxScreen> {
+  late final PageController _pageCtrl;
+  late int _index;
+
+  @override
+  void initState() {
+    super.initState();
+    _index = widget.initialIndex.clamp(0, widget.items.length - 1);
+    _pageCtrl = PageController(initialPage: _index);
+  }
+
+  @override
+  void dispose() {
+    _pageCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _downloadCurrent() async {
+    final cur = widget.items[_index];
+    try {
+      final saved = await DownloadService.downloadFile(
+        context: context,
+        api: widget.appState.api,
+        url: widget.appState.api.fsFileUrl('download', cur.fullPath),
+        filename: cur.name,
+        saveToGallery: true,
+      );
+      if (!mounted || saved == null) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已保存到相册：$saved')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('下载失败：$e')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cur = widget.items[_index];
+    return Scaffold(
+      backgroundColor: const Color(0xFF0E0D0C),
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF0E0D0C),
+        foregroundColor: YukiColors.paper,
+        shape: const Border(),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              cur.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: YukiColors.paper, fontSize: 15),
+            ),
+            if (widget.items.length > 1)
+              Text(
+                '${_index + 1} / ${widget.items.length}',
+                style: const TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 11,
+                  color: Color(0xFFB5AEA3),
+                ),
+              ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: '保存到相册',
+            icon: const Icon(Icons.download_rounded),
+            onPressed: _downloadCurrent,
+          ),
+        ],
+      ),
+      body: PageView.builder(
+        controller: _pageCtrl,
+        itemCount: widget.items.length,
+        onPageChanged: (i) => setState(() => _index = i),
+        itemBuilder: (ctx, i) {
+          final it = widget.items[i];
+          return InteractiveViewer(
+            maxScale: 4.5,
+            child: Center(
+              child: CachedNetworkImage(
+                imageUrl: widget.appState.api.fsFileUrl('preview', it.fullPath),
+                httpHeaders: widget.appState.api.authHeaders,
+                fit: BoxFit.contain,
+                placeholder: (c, u) =>
+                    const CircularProgressIndicator(color: YukiColors.red),
+                errorWidget: (c, u, e) => const Icon(
+                  Icons.broken_image_outlined,
+                  color: YukiColors.muted,
+                  size: 48,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _FsInfoSheet extends StatefulWidget {
+  final AppState appState;
+  final String logicalPath;
+
+  const _FsInfoSheet({required this.appState, required this.logicalPath});
+
+  @override
+  State<_FsInfoSheet> createState() => _FsInfoSheetState();
+}
+
+class _FsInfoSheetState extends State<_FsInfoSheet> {
+  FsInfoView? _info;
+  String? _error;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final info = await widget.appState.api.fsInfo(widget.logicalPath);
+      if (mounted) {
+        setState(() {
+          _info = info;
+          _loading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _revokeGallery(GalleryShareRef ref) async {
+    try {
+      await widget.appState.api.deleteImage(ref.id);
+      widget.appState.bumpPhotosRevision();
+      widget.appState.refreshQuota();
+      await _load();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已从图床撤销分享')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('撤销失败：$e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _revokeGuest(GuestShareRef ref) async {
+    try {
+      await widget.appState.api.deleteGuestFile(ref.id);
+      widget.appState.bumpGuestRevision();
+      widget.appState.refreshQuota();
+      await _load();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已撤销访客分享')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('撤销失败：$e')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final info = _info;
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(context).size.height * 0.8,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.info_outline_rounded,
+                      size: 19, color: YukiColors.red),
+                  const SizedBox(width: 8),
+                  const Text('属性与分享状态',
+                      style:
+                          TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                  const Spacer(),
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, size: 19),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+              const Divider(),
+              if (_loading)
+                const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(
+                    child: CircularProgressIndicator(color: YukiColors.red),
+                  ),
+                )
+              else if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(_error!,
+                      style: const TextStyle(color: YukiColors.red)),
+                )
+              else if (info != null)
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: YukiColors.paper,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: YukiColors.soft),
+                          ),
+                          child: Column(
+                            children: [
+                              _InfoRow(label: '路径', value: '/${info.path}'),
+                              _InfoRow(
+                                label: '类型',
+                                value: info.isDir ? '目录' : '文件',
+                              ),
+                              _InfoRow(
+                                label: info.isDir ? '递归大小' : '大小',
+                                value: fmtBytes(info.size),
+                              ),
+                              if (info.isDir)
+                                _InfoRow(
+                                  label: '包含内容',
+                                  value:
+                                      '${info.fileCount} 个文件，${info.dirCount} 个子目录',
+                                ),
+                              if (info.modified != null)
+                                _InfoRow(
+                                  label: '修改时间',
+                                  value: fmtTime(info.modified),
+                                ),
+                            ],
+                          ),
+                        ),
+                        if (info.sha256 != null && info.sha256!.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              const Text('SHA-256',
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: YukiColors.muted)),
+                              const Spacer(),
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact),
+                                onPressed: () {
+                                  Clipboard.setData(
+                                      ClipboardData(text: info.sha256!));
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                        content: Text('SHA-256 已复制')),
+                                  );
+                                },
+                                icon: const Icon(Icons.copy_rounded, size: 14),
+                                label: const Text('复制'),
+                              ),
+                            ],
+                          ),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: YukiColors.paper,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: YukiColors.softer),
+                            ),
+                            child: SelectableText(
+                              info.sha256!,
+                              style: const TextStyle(
+                                  fontFamily: 'monospace', fontSize: 11),
+                            ),
+                          ),
+                        ],
+                        if (!info.isDir) ...[
+                          const SizedBox(height: 14),
+                          Text(
+                            '图床公开分享 (${info.galleryShares.length})',
+                            style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: YukiColors.muted),
+                          ),
+                          const SizedBox(height: 6),
+                          if (info.galleryShares.isEmpty)
+                            const Text('暂未分享到公开图床',
+                                style: TextStyle(
+                                    fontSize: 12, color: YukiColors.muted))
+                          else
+                            for (final g in info.galleryShares)
+                              ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: const Icon(
+                                    Icons.photo_library_outlined,
+                                    size: 18),
+                                title: Text('相册「${g.albumName}」'),
+                                subtitle: Text(g.origName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis),
+                                trailing: TextButton(
+                                  style: TextButton.styleFrom(
+                                      foregroundColor: YukiColors.red),
+                                  onPressed: () => _revokeGallery(g),
+                                  child: const Text('撤销'),
+                                ),
+                              ),
+                          const SizedBox(height: 12),
+                          Text(
+                            '访客空间分享 (${info.guestShares.length})',
+                            style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: YukiColors.muted),
+                          ),
+                          const SizedBox(height: 6),
+                          if (info.guestShares.isEmpty)
+                            const Text('暂未分享到访客空间',
+                                style: TextStyle(
+                                    fontSize: 12, color: YukiColors.muted))
+                          else
+                            for (final s in info.guestShares)
+                              ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: const Icon(Icons.vpn_key_outlined,
+                                    size: 18),
+                                title: Text(
+                                  s.keyCode != null
+                                      ? '${(s.keyNote?.isNotEmpty ?? false) ? '${s.keyNote} · ' : ''}${groupGuestCode(s.keyCode!)}'
+                                      : '独立免密直链',
+                                ),
+                                subtitle: CountdownText(expiresAt: s.expiresAt),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      tooltip: '复制直链',
+                                      icon: const Icon(Icons.copy_rounded,
+                                          size: 17),
+                                      onPressed: () {
+                                        Clipboard.setData(ClipboardData(
+                                          text: widget.appState.api
+                                              .absoluteUrl(s.url),
+                                        ));
+                                        ScaffoldMessenger.of(context)
+                                            .showSnackBar(const SnackBar(
+                                                content: Text('直链已复制')));
+                                      },
+                                    ),
+                                    TextButton(
+                                      style: TextButton.styleFrom(
+                                          foregroundColor: YukiColors.red),
+                                      onPressed: () => _revokeGuest(s),
+                                      child: const Text('撤销'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _InfoRow extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _InfoRow({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 70,
+            child: Text(
+              label,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 12,
+                color: YukiColors.muted,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              textAlign: TextAlign.right,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 12,
+                color: YukiColors.ink,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 enum _GuestShareMode { standalone, existingKey, newKey }
 
 class _ShareToGuestDialog extends StatefulWidget {
   final AppState appState;
-  final String logicalPath;
-  final String fileName;
+  final List<String> paths;
+  final String displayLabel;
 
   const _ShareToGuestDialog({
     required this.appState,
-    required this.logicalPath,
-    required this.fileName,
+    required this.paths,
+    required this.displayLabel,
   });
 
   @override
@@ -1409,11 +2412,11 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
   bool _loadingKeys = true;
   _GuestShareMode _mode = _GuestShareMode.standalone;
   String? _selectedKeyId;
-  String _newKeyTtl = '1h';
+  String _newKeyTtl = '24h';
   final _newKeyNoteCtrl = TextEditingController();
   bool _busy = false;
   String? _error;
-  GuestUploadResp? _result;
+  GuestShareBatchResp? _batchResult;
 
   @override
   void initState() {
@@ -1450,16 +2453,17 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
       _error = null;
     });
     try {
-      final res = await widget.appState.api.shareGuest(
-        widget.logicalPath,
+      final res = await widget.appState.api.shareGuestBatch(
+        paths: widget.paths,
         keyId: _mode == _GuestShareMode.existingKey ? _selectedKeyId : null,
         newKeyTtl: _mode == _GuestShareMode.newKey ? _newKeyTtl : null,
-        newKeyNote: _mode == _GuestShareMode.newKey ? _newKeyNoteCtrl.text.trim() : null,
+        newKeyNote:
+            _mode == _GuestShareMode.newKey ? _newKeyNoteCtrl.text.trim() : null,
       );
       widget.appState.bumpGuestRevision();
       widget.appState.refreshQuota();
       if (!mounted) return;
-      setState(() => _result = res);
+      setState(() => _batchResult = res);
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     } finally {
@@ -1469,7 +2473,7 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final res = _result;
+    final res = _batchResult;
     return AlertDialog(
       backgroundColor: YukiColors.paperRaised,
       title: Text(
@@ -1485,7 +2489,7 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
       actions: [
         if (res == null) ...[
           TextButton(
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: () => Navigator.of(context).pop(false),
             child: const Text('取消'),
           ),
           FilledButton(
@@ -1494,7 +2498,7 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
           ),
         ] else ...[
           FilledButton(
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: () => Navigator.of(context).pop(true),
             child: const Text('完成'),
           ),
         ],
@@ -1508,14 +2512,14 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          widget.fileName,
+          widget.displayLabel,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
         ),
         const SizedBox(height: 6),
         const Text(
-          '仅免密直链仅管理员列表可见，拿到 URL 即可免密下载（24h 失效）；绑定密钥后，访客输入 8 位短码也可在列表直接查看并下载。',
+          '仅免密直链仅管理员列表可见，拿到 URL 即可免密下载（24h 失效）；绑定密钥后，访客输入 8 位短码或打开直达链接即可查看并下载。',
           style: TextStyle(fontSize: 12.5, color: YukiColors.muted),
         ),
         const SizedBox(height: 12),
@@ -1529,18 +2533,21 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
               ChoiceChip(
                 label: const Text('仅免密直链 (24h)'),
                 selected: _mode == _GuestShareMode.standalone,
-                onSelected: (_) => setState(() => _mode = _GuestShareMode.standalone),
+                onSelected: (v) =>
+                    setState(() => _mode = _GuestShareMode.standalone),
               ),
               if (_activeKeys.isNotEmpty)
                 ChoiceChip(
                   label: const Text('绑定已有密钥'),
                   selected: _mode == _GuestShareMode.existingKey,
-                  onSelected: (_) => setState(() => _mode = _GuestShareMode.existingKey),
+                  onSelected: (v) =>
+                      setState(() => _mode = _GuestShareMode.existingKey),
                 ),
               ChoiceChip(
                 label: const Text('新建命名密钥'),
                 selected: _mode == _GuestShareMode.newKey,
-                onSelected: (_) => setState(() => _mode = _GuestShareMode.newKey),
+                onSelected: (v) =>
+                    setState(() => _mode = _GuestShareMode.newKey),
               ),
             ],
           ),
@@ -1574,13 +2581,14 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
             ),
             const SizedBox(height: 10),
             Wrap(
-              spacing: 8,
+              spacing: 6,
+              runSpacing: 6,
               children: [
-                for (final pair in const [('30m', '30 分钟'), ('1h', '1 小时'), ('24h', '24 小时')])
+                for (final pair in _kGuestTtlOptions)
                   ChoiceChip(
                     label: Text(pair.$2),
                     selected: _newKeyTtl == pair.$1,
-                    onSelected: (_) => setState(() => _newKeyTtl = pair.$1),
+                    onSelected: (v) => setState(() => _newKeyTtl = pair.$1),
                   ),
               ],
             ),
@@ -1588,27 +2596,51 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
         ],
         if (_error != null) ...[
           const SizedBox(height: 10),
-          Text(_error!, style: const TextStyle(color: YukiColors.red, fontSize: 12.5)),
+          Text(_error!,
+              style: const TextStyle(color: YukiColors.red, fontSize: 12.5)),
         ],
       ],
     );
   }
 
-  Widget _buildResult(GuestUploadResp res) {
-    final fullUrl = widget.appState.api.absoluteUrl(res.url);
+  Widget _buildResult(GuestShareBatchResp res) {
+    final allUrls = res.items
+        .map((e) => widget.appState.api.absoluteUrl(e.url))
+        .join('\n');
+    final directGuestUrl = (res.keyCode != null && res.keyCode!.isNotEmpty)
+        ? '${widget.appState.api.baseUrl}/guest?key=${groupGuestCode(res.keyCode!)}'
+        : null;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(res.origName, style: const TextStyle(fontWeight: FontWeight.w700)),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            const Text('剩余有效期：',
-                style: TextStyle(fontSize: 12.5, color: YukiColors.muted)),
-            CountdownText(expiresAt: res.expiresAt),
-          ],
+        Text(
+          '成功分享 ${res.items.length} 个文件',
+          style: const TextStyle(fontWeight: FontWeight.w700),
         ),
+        if (res.skippedTooLarge.isNotEmpty || res.skippedUnsupported.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              [
+                if (res.skippedTooLarge.isNotEmpty)
+                  '跳过 ${res.skippedTooLarge.length} 个超 50MB 文件',
+                if (res.skippedUnsupported.isNotEmpty)
+                  '跳过 ${res.skippedUnsupported.length} 项不支持',
+              ].join('；'),
+              style: const TextStyle(fontSize: 12, color: YukiColors.red),
+            ),
+          ),
+        if (res.items.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              const Text('剩余有效期：',
+                  style: TextStyle(fontSize: 12.5, color: YukiColors.muted)),
+              CountdownText(expiresAt: res.items.first.expiresAt),
+            ],
+          ),
+        ],
         if (res.keyCode != null && res.keyCode!.isNotEmpty) ...[
           const SizedBox(height: 10),
           Container(
@@ -1626,22 +2658,24 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
                   res.keyNote != null && res.keyNote!.isNotEmpty
                       ? '已绑定密钥：${res.keyNote}'
                       : '已绑定临时密钥',
-                  style: const TextStyle(fontSize: 12, color: YukiColors.muted),
+                  style:
+                      const TextStyle(fontSize: 12, color: YukiColors.muted),
                 ),
                 const SizedBox(height: 4),
+                SelectableText(
+                  groupGuestCode(res.keyCode!),
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1.5,
+                  ),
+                ),
+                const SizedBox(height: 6),
                 Wrap(
-                  spacing: 10,
-                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 6,
                   children: [
-                    SelectableText(
-                      groupGuestCode(res.keyCode!),
-                      style: const TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1.5,
-                      ),
-                    ),
                     OutlinedButton.icon(
                       onPressed: () {
                         Clipboard.setData(
@@ -1654,37 +2688,50 @@ class _ShareToGuestDialogState extends State<_ShareToGuestDialog> {
                       icon: const Icon(Icons.key_rounded, size: 15),
                       label: const Text('复制密钥'),
                     ),
+                    if (directGuestUrl != null)
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: directGuestUrl));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('免输密直达链接已复制')),
+                          );
+                        },
+                        icon: const Icon(Icons.link_rounded, size: 15),
+                        label: const Text('复制直达链接'),
+                      ),
                   ],
                 ),
               ],
             ),
           ),
         ],
-        const SizedBox(height: 10),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: YukiColors.paper,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: YukiColors.softer),
+        if (allUrls.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: YukiColors.paper,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: YukiColors.softer),
+            ),
+            child: SelectableText(
+              allUrls,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
+            ),
           ),
-          child: SelectableText(
-            fullUrl,
-            style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: allUrls));
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('访客下载链接已复制')),
+              );
+            },
+            icon: const Icon(Icons.copy_rounded, size: 15),
+            label: Text(res.items.length > 1 ? '复制全部直链' : '复制直链'),
           ),
-        ),
-        const SizedBox(height: 10),
-        OutlinedButton.icon(
-          onPressed: () {
-            Clipboard.setData(ClipboardData(text: fullUrl));
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('访客下载链接已复制')),
-            );
-          },
-          icon: const Icon(Icons.copy_rounded, size: 15),
-          label: const Text('复制直链'),
-        ),
+        ],
       ],
     );
   }

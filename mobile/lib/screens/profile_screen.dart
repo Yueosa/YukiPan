@@ -23,6 +23,25 @@ class ProfileScreen extends StatelessWidget {
     );
   }
 
+  void _openChangePasswordDialog(BuildContext context) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => _ChangePasswordDialog(appState: appState),
+    );
+  }
+
+  void _openSessionsSheet(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: YukiColors.paperRaised,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) => _SessionsSheet(appState: appState),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -308,6 +327,24 @@ class ProfileScreen extends StatelessWidget {
                         },
                       ),
                       const Divider(),
+                      if (user != null) ...[
+                        ListTile(
+                          leading: const Icon(Icons.lock_reset_rounded),
+                          title: const Text('修改密码'),
+                          subtitle: const Text('修改当前账号密码并可选注销其他设备'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => _openChangePasswordDialog(context),
+                        ),
+                        const Divider(),
+                        ListTile(
+                          leading: const Icon(Icons.devices_rounded),
+                          title: const Text('登录设备与会话'),
+                          subtitle: const Text('查看活跃会话并支持远程踢下线'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => _openSessionsSheet(context),
+                        ),
+                        const Divider(),
+                      ],
                       ListTile(
                         leading: const Icon(Icons.settings_outlined),
                         title: const Text('设置'),
@@ -326,7 +363,7 @@ class ProfileScreen extends StatelessWidget {
                       ListTile(
                         leading: const Icon(Icons.info_outline_rounded),
                         title: const Text('关于 YukiPan'),
-                        subtitle: const Text('YukiPan 私人云盘客户端 v0.2.0'),
+                        subtitle: const Text('YukiPan 私人云盘客户端 v0.3.0'),
                         trailing: const Icon(Icons.chevron_right_rounded),
                         onTap: () {
                           showDialog<void>(
@@ -354,7 +391,7 @@ class ProfileScreen extends StatelessWidget {
                                 mainAxisSize: MainAxisSize.min,
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  const Text('版本：0.2.0'),
+                                  const Text('版本：0.3.0'),
                                   const SizedBox(height: 6),
                                   Text(
                                     '服务器：${appState.hasServerUrl ? appState.api.baseUrl : '未配置'}',
@@ -527,6 +564,15 @@ class _ConnectionDiagnosticsDialogState
                             : YukiColors.muted,
                       ),
                       const SizedBox(height: 10),
+                      if (res.health.ok && res.health.version != null) ...[
+                        _DiagRow(
+                          label: '后端状态',
+                          value:
+                              'v${res.health.version} · DB:${res.health.dbOk == true ? "正常" : "未知"} · Redis:${res.health.redisOk == true ? "正常" : "降级"}',
+                          mono: true,
+                        ),
+                        const SizedBox(height: 10),
+                      ],
                       ValueListenableBuilder<SseStatus>(
                         valueListenable: widget.appState.sseStatus,
                         builder: (ctx, sseNow, innerChild) => _DiagRow(
@@ -651,6 +697,318 @@ class _QuotaBar extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _ChangePasswordDialog extends StatefulWidget {
+  final AppState appState;
+
+  const _ChangePasswordDialog({required this.appState});
+
+  @override
+  State<_ChangePasswordDialog> createState() => _ChangePasswordDialogState();
+}
+
+class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
+  final _oldCtrl = TextEditingController();
+  final _newCtrl = TextEditingController();
+  final _confirmCtrl = TextEditingController();
+  bool _revokeOthers = true;
+  bool _busy = false;
+  String? _err;
+
+  @override
+  void dispose() {
+    _oldCtrl.dispose();
+    _newCtrl.dispose();
+    _confirmCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final oldPw = _oldCtrl.text;
+    final newPw = _newCtrl.text;
+    if (oldPw.isEmpty) {
+      setState(() => _err = '请输入当前密码');
+      return;
+    }
+    if (newPw.length < 6) {
+      setState(() => _err = '新密码至少 6 位');
+      return;
+    }
+    if (newPw != _confirmCtrl.text) {
+      setState(() => _err = '两次输入的新密码不一致');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _err = null;
+    });
+    try {
+      final revoked = await widget.appState.api.changePassword(
+        oldPassword: oldPw,
+        newPassword: newPw,
+        revokeOthers: _revokeOthers,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(revoked > 0
+              ? '密码已修改，并已注销其他 $revoked 台设备'
+              : '密码修改成功'),
+        ),
+      );
+    } catch (e) {
+      if (mounted) setState(() => _err = e.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: YukiColors.paperRaised,
+      title: const Text('修改密码',
+          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _oldCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: '当前密码'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _newCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: '新密码（至少 6 位）'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _confirmCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: '确认新密码'),
+            ),
+            const SizedBox(height: 8),
+            CheckboxListTile(
+              value: _revokeOthers,
+              onChanged: (v) => setState(() => _revokeOthers = v ?? true),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('同时注销其他设备会话', style: TextStyle(fontSize: 13)),
+            ),
+            if (_err != null) ...[
+              const SizedBox(height: 6),
+              Text(_err!,
+                  style: const TextStyle(color: YukiColors.red, fontSize: 12.5)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _busy ? null : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _busy ? null : _submit,
+          child: Text(_busy ? '提交中…' : '保存新密码'),
+        ),
+      ],
+    );
+  }
+}
+
+class _SessionsSheet extends StatefulWidget {
+  final AppState appState;
+
+  const _SessionsSheet({required this.appState});
+
+  @override
+  State<_SessionsSheet> createState() => _SessionsSheetState();
+}
+
+class _SessionsSheetState extends State<_SessionsSheet> {
+  List<SessionView> _items = [];
+  bool _loading = true;
+  String? _err;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _err = null;
+    });
+    try {
+      final list = await widget.appState.api.listSessions();
+      if (!mounted) return;
+      setState(() => _items = list);
+    } catch (e) {
+      if (mounted) setState(() => _err = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _revoke({String? id, bool othersOnly = false}) async {
+    setState(() => _busy = true);
+    try {
+      final n = await widget.appState.api
+          .revokeSession(id: id, othersOnly: othersOnly);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(othersOnly
+              ? (n > 0 ? '已注销其他 $n 台设备' : '暂无其他活跃设备')
+              : '已踢下线该设备'),
+        ),
+      );
+      await _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('操作失败：$e')));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  String _shortUa(String ua) {
+    if (ua.isEmpty) return '未知设备';
+    if (ua.contains('Dart')) return 'YukiPan Flutter 客户端';
+    if (ua.contains('Android')) return 'Android 浏览器';
+    if (ua.contains('iPhone') || ua.contains('iPad')) return 'iOS 浏览器';
+    if (ua.contains('Edg/')) return 'Edge 浏览器';
+    if (ua.contains('Chrome/')) return 'Chrome 浏览器';
+    if (ua.contains('Firefox/')) return 'Firefox 浏览器';
+    return ua.length > 40 ? '${ua.substring(0, 40)}…' : ua;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final othersCount = _items.where((s) => !s.isCurrent).length;
+    return DraggableScrollableSheet(
+      initialChildSize: 0.65,
+      minChildSize: 0.4,
+      maxChildSize: 0.9,
+      expand: false,
+      builder: (ctx, scrollCtrl) => Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 10, 8),
+            child: Row(
+              children: [
+                Text(
+                  '活跃登录设备 (${_items.length})',
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w800),
+                ),
+                const Spacer(),
+                if (othersCount > 0)
+                  TextButton(
+                    onPressed: _busy ? null : () => _revoke(othersOnly: true),
+                    child: const Text('踢出其他全部'),
+                  ),
+                IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.of(ctx).pop(),
+                ),
+              ],
+            ),
+          ),
+          const Divider(),
+          if (_loading)
+            const Expanded(
+              child: Center(
+                child: CircularProgressIndicator(color: YukiColors.red),
+              ),
+            )
+          else if (_err != null)
+            Expanded(
+              child: Center(
+                child: Text(_err!,
+                    style: const TextStyle(color: YukiColors.red)),
+              ),
+            )
+          else
+            Expanded(
+              child: ListView.separated(
+                controller: scrollCtrl,
+                padding: const EdgeInsets.all(14),
+                itemCount: _items.length,
+                separatorBuilder: (c, idx) => const Divider(height: 16),
+                itemBuilder: (c, i) {
+                  final s = _items[i];
+                  return ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(
+                      s.userAgent.contains('Dart')
+                          ? Icons.smartphone_rounded
+                          : Icons.computer_rounded,
+                      color: s.isCurrent ? const Color(0xFF2E8B57) : YukiColors.muted,
+                    ),
+                    title: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            _shortUa(s.userAgent),
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 14, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                        if (s.isCurrent) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: const Color(0x222E8B57),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: const Text(
+                              '当前',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: Color(0xFF2E8B57),
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    subtitle: Text(
+                      'IP: ${s.ipAddress.isEmpty ? "未知" : s.ipAddress} · 活跃: ${fmtTime(s.lastSeenAt)}',
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        color: YukiColors.muted,
+                      ),
+                    ),
+                    trailing: s.isCurrent
+                        ? null
+                        : OutlinedButton(
+                            onPressed: _busy ? null : () => _revoke(id: s.id),
+                            child: const Text('踢下线'),
+                          ),
+                  );
+                },
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

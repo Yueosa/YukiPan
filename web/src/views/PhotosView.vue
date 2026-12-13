@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
-import { xhrUpload } from '../upload'
 import { hashFile } from '../hash'
 import {
   extractFromInput,
@@ -10,11 +10,15 @@ import {
   checkBlobsInBatches,
   formatExistingLocations,
 } from '../folder'
+import { enqueueUploadBatch, makePhotoUploadRunner } from '../uploadQueue'
 import { auth, toast, absoluteUrl, copyText, syncRev } from '../store'
 import { fmtBytes, fmtTime, isImageName } from '../format'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import ConflictModal from '../components/ConflictModal.vue'
+
+const route = useRoute()
+const router = useRouter()
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 const PER_PAGE = 50
@@ -303,9 +307,32 @@ function resetWall(silent = false) {
   loadMore(seq, { silent, replace: true })
 }
 
+function syncUrlQuery() {
+  const q = {}
+  if (activeAlbum.value?.id) q.album = activeAlbum.value.id
+  else if (topMode.value === 'timeline') q.mode = 'timeline'
+  if (filters.q) q.q = filters.q
+  if (filters.tags.length) q.tags = filters.tags.join(',')
+  if (filters.favorite) q.fav = '1'
+  if (filters.orientation) q.ori = filters.orientation
+  if (filters.month) q.month = filters.month
+  if (filters.sort && filters.sort !== 'newest') q.sort = filters.sort
+  const cur = route.query || {}
+  const keys = new Set([...Object.keys(q), ...Object.keys(cur)])
+  let diff = false
+  for (const k of keys) {
+    if ((q[k] || '') !== (cur[k] || '')) {
+      diff = true
+      break
+    }
+  }
+  if (diff) router.replace({ query: q })
+}
+
 function openAlbum(a) {
   activeAlbum.value = a
   clearSelection()
+  syncUrlQuery()
   loadMonths()
   resetWall()
 }
@@ -314,6 +341,7 @@ function backToAlbums() {
   activeAlbum.value = null
   lightbox.open = false
   clearSelection()
+  syncUrlQuery()
   loadAlbums()
   loadMonths()
   if (topMode.value === 'timeline' || hasActiveFilter.value) {
@@ -321,11 +349,45 @@ function backToAlbums() {
   }
 }
 
-onMounted(() => {
-  loadAlbums()
+onMounted(async () => {
+  const q = route.query || {}
+  if (q.mode === 'timeline') topMode.value = 'timeline'
+  if (typeof q.q === 'string' && q.q.trim()) {
+    filters.q = q.q.trim()
+    searchInput.value = q.q.trim()
+  }
+  if (typeof q.tags === 'string' && q.tags.trim()) {
+    filters.tags.splice(0, filters.tags.length, ...q.tags.split(',').map((s) => s.trim()).filter(Boolean))
+  }
+  if (q.fav === '1' || q.fav === 'true') filters.favorite = true
+  if (typeof q.ori === 'string') filters.orientation = q.ori
+  if (typeof q.month === 'string') filters.month = q.month
+  if (typeof q.sort === 'string' && SORT_OPTIONS.some((o) => o.value === q.sort)) {
+    filters.sort = q.sort
+  }
+
+  await loadAlbums()
   loadTags()
+  if (typeof q.album === 'string' && q.album) {
+    const found = albums.value.find((a) => a.id === q.album)
+    if (found) activeAlbum.value = found
+  }
   loadMonths()
+  if (showWall.value) resetWall()
 })
+
+watch(
+  [
+    () => topMode.value,
+    () => filters.q,
+    () => filters.tags.join(','),
+    () => filters.favorite,
+    () => filters.orientation,
+    () => filters.month,
+    () => filters.sort,
+  ],
+  () => syncUrlQuery(),
+)
 
 // SSE 多端实时同步：其他设备改图床时静默刷新
 watch(
@@ -334,7 +396,7 @@ watch(
     loadAlbums(true)
     loadTags()
     loadMonths()
-    if (showWall.value && !admin.busy) {
+    if (showWall.value) {
       resetWall(true)
     }
   },
@@ -394,6 +456,7 @@ const batch = reactive({
   albumId: '', // '' 表示不更改
   favoriteMode: 'keep', // 'keep' | 'yes' | 'no'
   addTags: '',
+  removeTags: '',
   titlePrefix: '',
   deleteConfirm: false,
 })
@@ -403,8 +466,21 @@ function openBatchModal() {
   batch.albumId = ''
   batch.favoriteMode = 'keep'
   batch.addTags = ''
+  batch.removeTags = ''
   batch.titlePrefix = ''
   batch.open = true
+}
+
+function batchCopyLinks(asMarkdown = false) {
+  const chosen = images.value.filter((img) => selectedIds.has(img.id))
+  if (!chosen.length) return
+  const lines = chosen.map((img) => {
+    const url = absoluteUrl(img.url)
+    if (!asMarkdown) return url
+    const title = displayName(img).replace(/[[\]]/g, '')
+    return `![${title}](${url})`
+  })
+  copyText(lines.join('\n'))
 }
 
 async function doBatchFavorite(flag) {
@@ -433,11 +509,14 @@ async function doBatchMeta() {
   else if (batch.favoriteMode === 'no') payload.is_favorite = false
   const addTags = batch.addTags.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
   if (addTags.length) payload.add_tags = addTags
+  const removeTags = batch.removeTags.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+  if (removeTags.length) payload.remove_tags = removeTags
   if (batch.titlePrefix.trim()) payload.title_prefix = batch.titlePrefix
   if (
     !payload.album_id &&
     payload.is_favorite === undefined &&
     !payload.add_tags &&
+    !payload.remove_tags &&
     !payload.title_prefix
   ) {
     toast('请至少填写一项要批量修改的属性', 'error')
@@ -462,24 +541,87 @@ async function doBatchMeta() {
 async function doBatchDelete() {
   if (!selectedIds.size || batch.busy) return
   batch.busy = true
-  let ok = 0
-  let failed = 0
-  for (const id of Array.from(selectedIds)) {
-    try {
-      await api.post('/api/images/delete', { id })
-      ok++
-    } catch {
-      failed++
-    }
+  try {
+    const ids = Array.from(selectedIds)
+    const res = await api.post('/api/images/batch-delete', { ids })
+    batch.deleteConfirm = false
+    clearSelection()
+    toast(`已从图床拿掉 ${res.deleted} 张`)
+    loadAlbums(true)
+    loadTags()
+    loadMonths()
+    resetWall(true)
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    batch.busy = false
   }
-  batch.busy = false
-  batch.deleteConfirm = false
-  clearSelection()
-  toast(failed ? `已拿掉 ${ok} 张，失败 ${failed} 张` : `已从图床拿掉 ${ok} 张`, failed ? 'error' : 'info')
-  loadAlbums(true)
-  loadTags()
-  loadMonths()
-  resetWall(true)
+}
+
+async function setAsAlbumCover(img) {
+  if (!auth.user || !img) return
+  try {
+    await api.post('/api/albums/update', {
+      id: img.album_id,
+      cover_image_id: img.id,
+    })
+    toast('已设为该相册封面')
+    loadAlbums(true)
+  } catch (e) {
+    toast(e.message, 'error')
+  }
+}
+
+// ---------- 标签管理 (重命名/删除) ----------
+const tagManage = reactive({
+  open: false,
+  renaming: null, // { id, name }
+  newName: '',
+  busy: false,
+})
+
+function openRenameTag(t) {
+  tagManage.renaming = t
+  tagManage.newName = t.name
+}
+
+async function doRenameTag() {
+  if (!tagManage.renaming || !tagManage.newName.trim() || tagManage.busy) return
+  tagManage.busy = true
+  try {
+    const oldName = tagManage.renaming.name
+    const updated = await api.post('/api/tags/rename', {
+      id: tagManage.renaming.id,
+      name: tagManage.newName.trim(),
+    })
+    const idx = filters.tags.indexOf(oldName)
+    if (idx >= 0) filters.tags.splice(idx, 1, updated.name)
+    tagManage.renaming = null
+    toast(`标签已重命名为 #${updated.name}`)
+    await loadTags()
+    if (showWall.value) resetWall(true)
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    tagManage.busy = false
+  }
+}
+
+async function doDeleteTag(t) {
+  if (tagManage.busy) return
+  tagManage.busy = true
+  try {
+    await api.post('/api/tags/delete', { id: t.id })
+    const idx = filters.tags.indexOf(t.name)
+    if (idx >= 0) filters.tags.splice(idx, 1)
+    toast(`已删除标签 #${t.name}`)
+    await loadTags()
+    if (showWall.value) resetWall(true)
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    tagManage.busy = false
+  }
 }
 
 async function quickToggleFavorite(img) {
@@ -617,7 +759,7 @@ function onKey(e) {
 onMounted(() => document.addEventListener('keydown', onKey))
 onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
 
-// ---------- 管理（上传图片 + 上传文件夹建同名相册 + 预检冲突弹窗） ----------
+// ---------- 管理（多批次并发队列上传 + 相册元数据编辑 + 安全删相册） ----------
 const admin = reactive({
   uploadOpen: false,
   extracted: null,
@@ -625,11 +767,23 @@ const admin = reactive({
   albumId: '',
   newAlbumName: '',
   tagsInput: '',
-  busy: false,
-  statusText: '',
-  progress: -1,
+  titleInput: '',
+  descInput: '',
   albumOpen: false,
   albumName: '',
+  editAlbumOpen: false,
+  editAlbumTarget: null,
+  editAlbumName: '',
+  editAlbumDesc: '',
+  editAlbumOrder: 0,
+  editAlbumDefault: false,
+  editAlbumClearCover: false,
+  editAlbumBusy: false,
+  deleteAlbumOpen: false,
+  deleteAlbumTarget: null,
+  deleteAlbumMode: 'move_to_album', // 'move_to_album' | 'delete_images'
+  deleteAlbumTargetId: '',
+  deleteAlbumBusy: false,
   removeConfirm: false,
   targetImage: null,
 })
@@ -637,7 +791,7 @@ const uploadInput = ref(null)
 const folderInput = ref(null)
 const quickFolderInput = ref(null)
 
-const precheck = reactive({ active: false, text: '' })
+const precheck = reactive({ active: false, text: '', cancelRequested: false })
 const conflict = reactive({
   open: false,
   totalFiles: 0,
@@ -650,11 +804,11 @@ const conflict = reactive({
 function openUploadModal() {
   admin.extracted = null
   admin.albumMode = 'existing'
-  admin.albumId = activeAlbum.value && !activeAlbum.value.is_default ? activeAlbum.value.id : ''
+  admin.albumId = activeAlbum.value ? activeAlbum.value.id : ''
   admin.newAlbumName = ''
   admin.tagsInput = ''
-  admin.statusText = ''
-  admin.progress = -1
+  admin.titleInput = ''
+  admin.descInput = ''
   admin.uploadOpen = true
 }
 
@@ -727,7 +881,7 @@ async function fetchAlbumFilenames(albumId) {
 }
 
 async function submitUploadModal() {
-  if (!admin.extracted?.items?.length || admin.busy) return
+  if (!admin.extracted?.items?.length) return
   if (admin.albumMode === 'new' && !admin.newAlbumName.trim()) {
     toast('请输入新相册名', 'error')
     return
@@ -738,14 +892,23 @@ async function submitUploadModal() {
     albumId: admin.albumId,
     newAlbumName: admin.newAlbumName.trim(),
     tags: tagsList,
+    title: admin.titleInput.trim(),
+    description: admin.descInput.trim(),
   }
   const ext = admin.extracted
   admin.uploadOpen = false
   await startPhotoPrecheck(ext, opts)
 }
 
+function cancelPrecheck() {
+  precheck.cancelRequested = true
+}
+
 async function startPhotoPrecheck(extracted, opts) {
-  if (precheck.active || admin.busy) return
+  if (precheck.active) {
+    toast('上一批预检仍在进行中，请稍候或先取消', 'error')
+    return
+  }
 
   let nonImageCount = 0
   const oversized = []
@@ -778,10 +941,15 @@ async function startPhotoPrecheck(extracted, opts) {
   }
 
   precheck.active = true
+  precheck.cancelRequested = false
   precheck.text = `正在预检相册与图片 (${validItems.length} 张)…`
 
   try {
     await loadAlbums(true)
+    if (precheck.cancelRequested) {
+      toast('已取消预检')
+      return
+    }
     const albumNameSet = new Set(albums.value.map((a) => a.name))
     const defaultAlbum = albums.value.find((a) => a.is_default) || null
 
@@ -816,6 +984,10 @@ async function startPhotoPrecheck(extracted, opts) {
       opts.albumMode === 'existing' ? (opts.albumId || defaultAlbum?.id || '') : ''
 
     for (const item of validItems) {
+      if (precheck.cancelRequested) {
+        toast('已取消预检')
+        return
+      }
       const groupKey =
         opts.albumMode === 'folder' && item.rootFolder
           ? `folder:${item.rootFolder}`
@@ -849,12 +1021,20 @@ async function startPhotoPrecheck(extracted, opts) {
 
     const hashes = []
     for (let i = 0; i < validItems.length; i++) {
+      if (precheck.cancelRequested) {
+        toast('已取消预检')
+        return
+      }
       const item = validItems[i]
       precheck.text = `正在计算图片校验和并查重 (${i + 1} / ${validItems.length})…`
       if (item.file.size > 0) {
         item.sha256 = await hashFile(item.file)
         hashes.push(item.sha256)
       }
+    }
+    if (precheck.cancelRequested) {
+      toast('已取消预检')
+      return
     }
     const matches = hashes.length ? await checkBlobsInBatches(hashes) : {}
     const contentDuplicates = []
@@ -900,9 +1080,11 @@ async function startPhotoPrecheck(extracted, opts) {
       contentPolicy: 'upload',
     })
   } catch (err) {
+    toast(err.message || '图片预检失败', 'error')
+  } finally {
     precheck.active = false
     precheck.text = ''
-    toast(err.message || '图片预检失败', 'error')
+    precheck.cancelRequested = false
   }
 }
 
@@ -975,85 +1157,58 @@ async function executePhotoUpload(pending, decision) {
     return
   }
 
-  admin.busy = true
-  admin.progress = 0
-  admin.statusText = `准备上传 ${planned.length} 张图片…`
-
+  // 先一次性建好需要的新相册，随后将所有图片推入全局 3 路并发队列（不阻塞继续选图/切页）
   const createdAlbumIds = new Map()
-  let uploadedCount = 0
-  let instantCount = 0
-  let failedCount = 0
-
   try {
-    for (let i = 0; i < planned.length; i++) {
-      const item = planned[i]
-      let targetAlbumId = opts.albumMode === 'existing' ? opts.albumId : ''
-
-      if (item.createAlbumName) {
-        if (!createdAlbumIds.has(item.createAlbumName)) {
-          const created = await api.post('/api/albums', { name: item.createAlbumName })
-          createdAlbumIds.set(item.createAlbumName, created.id)
-        }
-        targetAlbumId = createdAlbumIds.get(item.createAlbumName)
-      }
-
-      admin.statusText = `正在上传 (${i + 1} / ${planned.length})：${item.finalName}`
-      try {
-        let done = false
-        if (item.sha256) {
-          try {
-            await api.post('/api/images/instant', {
-              name: item.finalName,
-              sha256: item.sha256,
-              size: item.file.size,
-              album_id: targetAlbumId || undefined,
-              tags: opts.tags.length ? opts.tags : undefined,
-            })
-            instantCount++
-            uploadedCount++
-            done = true
-          } catch (e) {
-            if (e.status !== 404) throw e
-          }
-        }
-        if (!done) {
-          await xhrUpload('/api/images/upload', item.file, {
-            filename: item.finalName,
-            fields: {
-              album_id: targetAlbumId,
-              tags: opts.tags.length ? JSON.stringify(opts.tags) : '',
-            },
-            onProgress: (loaded, t) => {
-              admin.progress = ((i + (t ? loaded / t : 0)) / planned.length) * 100
-            },
-          }).promise
-          uploadedCount++
-        }
-        admin.progress = ((i + 1) / planned.length) * 100
-      } catch (e) {
-        failedCount++
-        toast(`「${item.finalName}」上传失败：${e.message}`, 'error')
-      }
+    const namesToCreate = Array.from(new Set(planned.map((x) => x.createAlbumName).filter(Boolean)))
+    for (const nm of namesToCreate) {
+      const created = await api.post('/api/albums', { name: nm })
+      createdAlbumIds.set(nm, created.id)
     }
-
-    const parts = [`成功 ${uploadedCount} 张`]
-    if (instantCount) parts.push(`其中秒传 ${instantCount} 张`)
-    if (skippedCount) parts.push(`跳过 ${skippedCount} 张`)
-    if (failedCount) parts.push(`失败 ${failedCount} 张`)
-    toast(`传图完成：${parts.join('，')}`, failedCount ? 'error' : 'info')
-
-    await loadAlbums(true)
-    await loadTags()
-    await loadMonths()
-    if (showWall.value) resetWall(true)
+    if (namesToCreate.length) await loadAlbums(true)
   } catch (e) {
-    toast(e.message, 'error')
-  } finally {
-    admin.busy = false
-    admin.progress = -1
-    admin.statusText = ''
-    admin.extracted = null
+    toast(e.message || '创建目标相册失败', 'error')
+    return
   }
+
+  const albumNameById = new Map(albums.value.map((a) => [a.id, a.name]))
+  const queueItems = planned.map((item) => {
+    const targetAlbumId = item.createAlbumName
+      ? createdAlbumIds.get(item.createAlbumName)
+      : opts.albumMode === 'existing'
+        ? opts.albumId
+        : ''
+    const targetLabel = item.createAlbumName || albumNameById.get(targetAlbumId) || '默认相册'
+    return {
+      label: item.finalName,
+      targetLabel,
+      size: item.file.size,
+      run: makePhotoUploadRunner(item.file, {
+        albumId: targetAlbumId,
+        tags: opts.tags || [],
+        title: planned.length === 1 ? opts.title || '' : '',
+        description: planned.length === 1 ? opts.description || '' : '',
+        finalName: item.finalName,
+        precomputedSha256: item.sha256,
+      }),
+    }
+  })
+
+  if (skippedCount > 0) {
+    toast(`已加入上传队列 ${queueItems.length} 张（跳过 ${skippedCount} 张）`)
+  }
+  admin.extracted = null
+  enqueueUploadBatch({
+    space: 'photos',
+    label: `图床上传 (${queueItems.length} 张)`,
+    items: queueItems,
+    onDone: () => {
+      loadAlbums(true)
+      loadTags()
+      loadMonths()
+      if (showWall.value) resetWall(true)
+    },
+  })
 }
 
 async function doCreateAlbum() {
@@ -1070,13 +1225,105 @@ async function doCreateAlbum() {
   }
 }
 
-async function doDeleteAlbum(a) {
+function openEditAlbum(a) {
+  if (!a) return
+  admin.editAlbumTarget = a
+  admin.editAlbumName = a.name
+  admin.editAlbumDesc = a.description || ''
+  admin.editAlbumOrder = a.sort_order || 0
+  admin.editAlbumDefault = Boolean(a.is_default)
+  admin.editAlbumClearCover = false
+  admin.editAlbumOpen = true
+}
+
+async function doSaveAlbumMeta() {
+  const target = admin.editAlbumTarget
+  if (!target || admin.editAlbumBusy) return
+  const name = admin.editAlbumName.trim()
+  if (!name) {
+    toast('相册名不能为空', 'error')
+    return
+  }
+  admin.editAlbumBusy = true
   try {
-    await api.post('/api/albums/delete', { id: a.id })
-    toast('相册已删除')
-    loadAlbums()
+    const payload = {
+      id: target.id,
+      name,
+      description: admin.editAlbumDesc.trim(),
+      sort_order: Number(admin.editAlbumOrder) || 0,
+    }
+    if (admin.editAlbumDefault && !target.is_default) payload.set_default = true
+    if (admin.editAlbumClearCover) payload.clear_cover = true
+    const updated = await api.post('/api/albums/update', payload)
+    if (activeAlbum.value && activeAlbum.value.id === updated.id) {
+      activeAlbum.value = updated
+    }
+    admin.editAlbumOpen = false
+    toast('相册信息已更新')
+    await loadAlbums(true)
   } catch (e) {
     toast(e.message, 'error')
+  } finally {
+    admin.editAlbumBusy = false
+  }
+}
+
+async function openDeleteAlbum(a) {
+  if (!a) return
+  if (a.image_count === 0) {
+    try {
+      await api.post('/api/albums/delete', { id: a.id })
+      toast(`已删除空相册「${a.name}」`)
+      if (activeAlbum.value?.id === a.id) {
+        activeAlbum.value = null
+        syncUrlQuery()
+      }
+      await loadAlbums()
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+    return
+  }
+  admin.deleteAlbumTarget = a
+  const others = albums.value.filter((x) => x.id !== a.id)
+  admin.deleteAlbumMode = others.length ? 'move_to_album' : 'delete_images'
+  admin.deleteAlbumTargetId = others[0]?.id || ''
+  admin.deleteAlbumOpen = true
+}
+
+async function doConfirmDeleteAlbum() {
+  const a = admin.deleteAlbumTarget
+  if (!a || admin.deleteAlbumBusy) return
+  if (admin.deleteAlbumMode === 'move_to_album' && !admin.deleteAlbumTargetId) {
+    toast('请选择要迁移到的目标相册', 'error')
+    return
+  }
+  admin.deleteAlbumBusy = true
+  try {
+    const payload = {
+      id: a.id,
+      mode: admin.deleteAlbumMode,
+      target_album_id: admin.deleteAlbumMode === 'move_to_album' ? admin.deleteAlbumTargetId : undefined,
+    }
+    const res = await api.post('/api/albums/delete', payload)
+    admin.deleteAlbumOpen = false
+    if (activeAlbum.value?.id === a.id) {
+      activeAlbum.value = null
+      syncUrlQuery()
+    }
+    toast(
+      admin.deleteAlbumMode === 'move_to_album'
+        ? `已迁移图片并删除相册「${a.name}」`
+        : `已删除相册「${a.name}」并移出 ${res.deleted_images || 0} 张图床图片`,
+    )
+    await loadAlbums()
+    loadTags()
+    loadMonths()
+    if (showWall.value) resetWall(true)
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    admin.deleteAlbumBusy = false
   }
 }
 
@@ -1117,13 +1364,12 @@ async function doRemoveImage() {
   >
     <input ref="quickFolderInput" type="file" webkitdirectory directory multiple hidden @change="onQuickFolderPick" />
 
-    <!-- 预检 / 批量上传进度条 -->
-    <div v-if="precheck.active || admin.busy" class="photos__progress card">
+    <!-- 预检进度条（支持中途取消） -->
+    <div v-if="precheck.active" class="photos__progress card">
       <div class="photos__progress-row mono">
-        <span>{{ precheck.active ? precheck.text : admin.statusText }}</span>
-        <span v-if="admin.progress >= 0">{{ Math.round(admin.progress) }}%</span>
+        <span>{{ precheck.text }}</span>
+        <button class="btn btn--ghost btn--small" @click="cancelPrecheck">取消预检</button>
       </div>
-      <span v-if="admin.progress >= 0" class="rail"><span class="rail__fill" :style="{ '--p': admin.progress / 100 }" /></span>
     </div>
 
     <!-- 顶部栏：相册 / 时间线 切换 + 管理按钮 -->
@@ -1132,6 +1378,7 @@ async function doRemoveImage() {
         <template v-if="activeAlbum">
           <button class="btn btn--ghost btn--small" @click="backToAlbums"><Icon name="back" /> 相册</button>
           <h1 class="page-title">{{ activeAlbum.name }}</h1>
+          <span v-if="activeAlbum.is_default" class="album__default-tag mono">默认</span>
           <span class="mono muted">{{ total }} 张</span>
         </template>
         <template v-else>
@@ -1178,22 +1425,35 @@ async function doRemoveImage() {
           </button>
         </div>
 
+        <a
+          v-if="activeAlbum && total > 0"
+          class="btn"
+          :href="`/api/albums/zip?album_id=${encodeURIComponent(activeAlbum.id)}`"
+          title="打包下载整本相册 ZIP"
+        >
+          <Icon name="zip" :size="14" /> 打包下载
+        </a>
+
         <template v-if="auth.user">
+          <button v-if="activeAlbum" class="btn" title="编辑相册信息" @click="openEditAlbum(activeAlbum)">
+            <Icon name="pencil" :size="14" /> 编辑相册
+          </button>
           <button v-if="showWall && images.length" class="btn" :class="{ 'btn--primary': selectMode }" @click="toggleSelectMode">
             <Icon name="check" :size="14" /> {{ selectMode ? '退出多选' : '多选' }}
           </button>
-          <button v-if="!showWall || activeAlbum" class="btn" :disabled="admin.busy" @click="quickFolderInput?.click()">
+          <button v-if="!showWall || activeAlbum" class="btn" @click="quickFolderInput?.click()">
             <Icon name="folderUp" /> 传文件夹
           </button>
           <button v-if="!showWall" class="btn btn--primary" @click="admin.albumOpen = true">
             <Icon name="plus" /> 新建相册
           </button>
-          <button v-else class="btn btn--primary" :disabled="admin.busy" @click="openUploadModal">
+          <button v-else class="btn btn--primary" @click="openUploadModal">
             <Icon name="upload" /> 上传图片
           </button>
         </template>
       </div>
     </div>
+    <p v-if="activeAlbum?.description" class="album-active-desc">{{ activeAlbum.description }}</p>
 
     <!-- 搜索 + 排序 + 筛选工具栏 -->
     <div class="toolbar">
@@ -1264,17 +1524,24 @@ async function doRemoveImage() {
         <div class="fpanel__taghead">
           <span class="fpanel__label mono">标签 (多选交集)</span>
           <input v-model="filters.tagSearch" class="input fpanel__tagsearch" placeholder="过滤标签…" />
+          <button v-if="auth.user" class="btn btn--ghost btn--small" @click="tagManage.open = !tagManage.open">
+            {{ tagManage.open ? '完成管理' : '管理标签' }}
+          </button>
         </div>
         <div class="fpanel__chips">
-          <button
-            v-for="t in filteredTagPool"
-            :key="t.id"
-            class="chip"
-            :class="{ 'chip--active': filters.tags.includes(t.name) }"
-            @click="toggleFilterTag(t.name)"
-          >
-            #{{ t.name }} <span class="photos__tagcount">{{ t.count }}</span>
-          </button>
+          <span v-for="t in filteredTagPool" :key="t.id" class="tagchip-wrap">
+            <button
+              class="chip"
+              :class="{ 'chip--active': filters.tags.includes(t.name) }"
+              @click="toggleFilterTag(t.name)"
+            >
+              #{{ t.name }} <span class="photos__tagcount">{{ t.count }}</span>
+            </button>
+            <template v-if="auth.user && tagManage.open">
+              <button class="tagchip-op" title="重命名标签" @click.stop="openRenameTag(t)"><Icon name="pencil" :size="11" /></button>
+              <button class="tagchip-op tagchip-op--del" title="删除标签" @click.stop="doDeleteTag(t)"><Icon name="trash" :size="11" /></button>
+            </template>
+          </span>
           <span v-if="!filteredTagPool.length" class="muted fpanel__empty">没有匹配的标签</span>
         </div>
       </div>
@@ -1312,6 +1579,12 @@ async function doRemoveImage() {
         {{ selectedCount === images.length && images.length ? '取消全选' : '全选当前' }}
       </button>
       <div class="batchbar__ops">
+        <button class="btn btn--small" :disabled="!selectedCount" @click="batchCopyLinks(false)">
+          <Icon name="copy" :size="12" /> 复制直链
+        </button>
+        <button class="btn btn--small" :disabled="!selectedCount" @click="batchCopyLinks(true)">
+          <Icon name="markdown" :size="12" /> 复制 MD
+        </button>
         <button class="btn btn--small" :disabled="!selectedCount || batch.busy" @click="doBatchFavorite(true)">
           <Icon name="starFill" :size="12" /> 标星
         </button>
@@ -1336,17 +1609,21 @@ async function doRemoveImage() {
             <img v-if="a.cover_url" :src="a.cover_url" :alt="a.name" loading="lazy" decoding="async" />
             <Icon v-else name="image" :size="30" class="album__placeholder" />
             <span class="album__badge mono">{{ a.image_count }} 张</span>
-            <button
-              v-if="auth.user && !a.is_default && a.image_count === 0"
-              class="album__del-float"
-              title="删除空相册"
-              @click.stop="doDeleteAlbum(a)"
-            >
-              <Icon name="trash" :size="13" />
-            </button>
+            <div v-if="auth.user" class="album__float-ops">
+              <button class="album__op-btn" title="编辑相册" @click.stop="openEditAlbum(a)">
+                <Icon name="pencil" :size="13" />
+              </button>
+              <button class="album__op-btn album__op-btn--del" :title="a.image_count === 0 ? '删除空相册' : '删除相册'" @click.stop="openDeleteAlbum(a)">
+                <Icon name="trash" :size="13" />
+              </button>
+            </div>
           </div>
           <div class="album__meta">
-            <h2 class="album__name">{{ a.name }}</h2>
+            <div class="album__head-row">
+              <h2 class="album__name">{{ a.name }}</h2>
+              <span v-if="a.is_default" class="album__default-tag mono">默认</span>
+            </div>
+            <p v-if="a.description" class="album__desc">{{ a.description }}</p>
           </div>
         </article>
       </div>
@@ -1358,17 +1635,20 @@ async function doRemoveImage() {
             <Icon v-else name="image" :size="20" class="album__placeholder" />
           </div>
           <div class="album-row__info">
-            <strong class="album__name">{{ a.name }}</strong>
-            <span class="mono muted">{{ a.image_count }} 张</span>
+            <div class="album__head-row">
+              <strong class="album__name">{{ a.name }}</strong>
+              <span v-if="a.is_default" class="album__default-tag mono">默认</span>
+            </div>
+            <span class="mono muted">{{ a.image_count }} 张<template v-if="a.description"> · {{ a.description }}</template></span>
           </div>
-          <button
-            v-if="auth.user && !a.is_default && a.image_count === 0"
-            class="btn btn--ghost btn--small btn--danger"
-            title="删除空相册"
-            @click.stop="doDeleteAlbum(a)"
-          >
-            <Icon name="trash" :size="13" />
-          </button>
+          <div v-if="auth.user" class="album-row__ops">
+            <button class="btn btn--ghost btn--small" title="编辑相册" @click.stop="openEditAlbum(a)">
+              <Icon name="pencil" :size="13" />
+            </button>
+            <button class="btn btn--ghost btn--small btn--danger" :title="a.image_count === 0 ? '删除空相册' : '删除相册'" @click.stop="openDeleteAlbum(a)">
+              <Icon name="trash" :size="13" />
+            </button>
+          </div>
         </div>
       </div>
     </template>
@@ -1525,11 +1805,17 @@ async function doRemoveImage() {
                 </span>
               </span>
               <span class="lightbox__ops">
+                <a class="btn btn--small" :href="current.url" :download="current.orig_name">
+                  <Icon name="download" :size="13" /> 下载原图
+                </a>
                 <button class="btn btn--small" @click="copyText(absoluteUrl(current.url))">
                   <Icon name="copy" :size="13" /> 复制直链
                 </button>
                 <button class="btn btn--small" @click="copyMarkdown(current)">
                   <Icon name="markdown" :size="13" /> 复制 MD
+                </button>
+                <button v-if="auth.user" class="btn btn--small" @click="setAsAlbumCover(current)">
+                  <Icon name="pin" :size="13" /> 设为封面
                 </button>
                 <button
                   v-if="auth.user"
@@ -1573,11 +1859,11 @@ async function doRemoveImage() {
           <form v-if="auth.user" class="drawer__form" @submit.prevent="saveMetaDrawer">
             <label class="drawer__field">
               <span class="mono">自定义名称（不改直链 URL）</span>
-              <input v-model="editMeta.title" class="input" maxlength="120" placeholder="如：2025国际ACM比赛" />
+              <input v-model="editMeta.title" class="input" maxlength="160" placeholder="如：2025国际ACM比赛" />
             </label>
             <label class="drawer__field">
               <span class="mono">备注 / 描述</span>
-              <textarea v-model="editMeta.description" class="input drawer__textarea" rows="3" maxlength="500" placeholder="记录拍摄背景、地点或人物…" />
+              <textarea v-model="editMeta.description" class="input drawer__textarea" rows="3" maxlength="2000" placeholder="记录拍摄背景、地点或人物…" />
             </label>
             <label class="drawer__field">
               <span class="mono">拍摄时间</span>
@@ -1638,6 +1924,10 @@ async function doRemoveImage() {
           <input v-model="batch.addTags" class="input" placeholder="2025, 精选" />
         </label>
         <label class="upform__field mono">
+          移除标签（逗号分隔）
+          <input v-model="batch.removeTags" class="input" placeholder="待整理, 草稿" />
+        </label>
+        <label class="upform__field mono">
           统一添加标题前缀（留空不改）
           <input v-model="batch.titlePrefix" class="input" placeholder="例如：2025国际ACM - " />
         </label>
@@ -1694,7 +1984,7 @@ async function doRemoveImage() {
           目标相册
           <select v-model="admin.albumId" class="input">
             <option value="">默认相册</option>
-            <option v-for="a in albums.filter((x) => !x.is_default)" :key="a.id" :value="a.id">{{ a.name }}</option>
+            <option v-for="a in albums" :key="a.id" :value="a.id">{{ a.name }}{{ a.is_default ? ' (默认)' : '' }}</option>
           </select>
         </label>
         <label v-else-if="admin.albumMode === 'new'" class="upform__field mono">
@@ -1709,11 +1999,95 @@ async function doRemoveImage() {
           标签 (逗号分隔, 可空)
           <input v-model="admin.tagsInput" class="input" placeholder="风景, 旅行" />
         </label>
+        <template v-if="admin.extracted?.items?.length === 1">
+          <label class="upform__field mono">
+            自定义标题 (可选)
+            <input v-model="admin.titleInput" class="input" maxlength="160" placeholder="留空默认显示原文件名" />
+          </label>
+          <label class="upform__field mono">
+            备注 / 说明 (可选)
+            <textarea v-model="admin.descInput" class="input drawer__textarea" rows="2" maxlength="2000" placeholder="拍摄地点、背景说明…" />
+          </label>
+        </template>
       </div>
       <template #footer>
         <button class="btn" @click="admin.uploadOpen = false">取消</button>
-        <button class="btn btn--primary" :disabled="!admin.extracted?.items?.length || admin.busy" @click="submitUploadModal">
-          开始检查并上传
+        <button class="btn btn--primary" :disabled="!admin.extracted?.items?.length" @click="submitUploadModal">
+          加入上传队列
+        </button>
+      </template>
+    </Modal>
+
+    <!-- 编辑相册元数据 -->
+    <Modal v-if="admin.editAlbumOpen && admin.editAlbumTarget" title="编辑相册" @close="admin.editAlbumOpen = false">
+      <div class="upform">
+        <label class="upform__field mono">
+          相册名称
+          <input v-model="admin.editAlbumName" class="input" maxlength="100" />
+        </label>
+        <label class="upform__field mono">
+          相册简介
+          <textarea v-model="admin.editAlbumDesc" class="input drawer__textarea" rows="3" maxlength="1000" placeholder="介绍本相册的主题或时间段…" />
+        </label>
+        <label class="upform__field mono">
+          排序权重（数字越大越靠前）
+          <input v-model.number="admin.editAlbumOrder" class="input" type="number" />
+        </label>
+        <label class="drawer__check">
+          <input v-model="admin.editAlbumDefault" type="checkbox" :disabled="admin.editAlbumTarget.is_default" />
+          <span>设为默认相册</span>
+        </label>
+        <label v-if="admin.editAlbumTarget.cover_image_id" class="drawer__check">
+          <input v-model="admin.editAlbumClearCover" type="checkbox" />
+          <span>清除自定义封面（恢复最新图片为封面）</span>
+        </label>
+      </div>
+      <template #footer>
+        <button class="btn" @click="admin.editAlbumOpen = false">取消</button>
+        <button class="btn btn--primary" :disabled="admin.editAlbumBusy" @click="doSaveAlbumMeta">
+          {{ admin.editAlbumBusy ? '保存中…' : '保存修改' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- 删除非空相册弹窗 -->
+    <Modal v-if="admin.deleteAlbumOpen && admin.deleteAlbumTarget" title="删除非空相册" @close="admin.deleteAlbumOpen = false">
+      <div class="upform">
+        <p class="photos__confirm">
+          相册「{{ admin.deleteAlbumTarget.name }}」内还有 <strong>{{ admin.deleteAlbumTarget.image_count }}</strong> 张图片，请选择处理方式：
+        </p>
+        <label v-if="albums.filter((x) => x.id !== admin.deleteAlbumTarget.id).length" class="upform__mode">
+          <input v-model="admin.deleteAlbumMode" type="radio" value="move_to_album" />
+          <span>将图片迁移到其他相册后再删除</span>
+        </label>
+        <label v-if="admin.deleteAlbumMode === 'move_to_album'" class="upform__field mono">
+          目标相册
+          <select v-model="admin.deleteAlbumTargetId" class="input">
+            <option v-for="a in albums.filter((x) => x.id !== admin.deleteAlbumTarget.id)" :key="a.id" :value="a.id">
+              {{ a.name }}
+            </option>
+          </select>
+        </label>
+        <label class="upform__mode">
+          <input v-model="admin.deleteAlbumMode" type="radio" value="delete_images" />
+          <span>删除相册并从图床拿掉其中全部图片（私有文件不受影响）</span>
+        </label>
+      </div>
+      <template #footer>
+        <button class="btn" @click="admin.deleteAlbumOpen = false">取消</button>
+        <button class="btn btn--primary" :disabled="admin.deleteAlbumBusy" @click="doConfirmDeleteAlbum">
+          {{ admin.deleteAlbumBusy ? '处理中…' : '确认删除' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- 重命名标签 -->
+    <Modal v-if="tagManage.renaming" title="重命名标签" @close="tagManage.renaming = null">
+      <input v-model="tagManage.newName" class="input" maxlength="64" placeholder="输入新标签名（与已有标签同名将自动合并）" @keyup.enter="doRenameTag" />
+      <template #footer>
+        <button class="btn" @click="tagManage.renaming = null">取消</button>
+        <button class="btn btn--primary" :disabled="!tagManage.newName.trim() || tagManage.busy" @click="doRenameTag">
+          确认重命名
         </button>
       </template>
     </Modal>
@@ -2683,6 +3057,116 @@ async function doRemoveImage() {
 .photos__confirm {
   font-size: 14px;
   line-height: 1.7;
+}
+
+.album-active-desc {
+  margin: -8px 0 14px;
+  font-size: 13.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.album__float-ops {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  gap: 5px;
+  opacity: 0;
+  transition: opacity .18s var(--ease-out);
+}
+
+.album:hover .album__float-ops,
+.album:focus-within .album__float-ops {
+  opacity: 1;
+}
+
+.album__op-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(24, 23, 18, .66);
+  color: #f3efe7;
+  cursor: pointer;
+}
+
+.album__op-btn:hover {
+  background: var(--ink);
+}
+
+.album__op-btn--del:hover {
+  background: var(--red);
+}
+
+.album__head-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.album__default-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--soft);
+  background: var(--paper);
+  color: var(--muted);
+  flex: none;
+}
+
+.album__desc {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.album-row__ops {
+  display: inline-flex;
+  gap: 4px;
+  flex: none;
+}
+
+.tagchip-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.tagchip-op {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--soft);
+  border-radius: 999px;
+  background: var(--paper-raised);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.tagchip-op:hover {
+  color: var(--ink);
+  border-color: var(--ink);
+}
+
+.tagchip-op--del:hover {
+  color: var(--red);
+  border-color: var(--red);
+}
+
+@media (hover: none) {
+  .album__float-ops {
+    opacity: 1;
+  }
 }
 
 @media (max-width: 860px) {

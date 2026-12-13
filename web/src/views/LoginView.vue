@@ -3,12 +3,14 @@ import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { auth } from '../store'
+import Icon from '../components/Icon.vue'
 
 const route = useRoute()
 const router = useRouter()
 
 const username = ref('')
 const password = ref('')
+const showPassword = ref(false)
 const error = ref('')
 const busy = ref(false)
 
@@ -44,7 +46,23 @@ async function submit() {
       </label>
       <label class="login__field">
         <span class="mono">密码</span>
-        <input v-model="password" class="input" type="password" autocomplete="current-password" required />
+        <div class="login__pw-wrap">
+          <input
+            v-model="password"
+            class="input login__pw-input"
+            :type="showPassword ? 'text' : 'password'"
+            autocomplete="current-password"
+            required
+          />
+          <button
+            type="button"
+            class="login__pw-toggle"
+            :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+            @click="showPassword = !showPassword"
+          >
+            <Icon :name="showPassword ? 'eyeOff' : 'eye'" :size="15" />
+          </button>
+        </div>
       </label>
 
       <p v-if="error" class="login__error">{{ error }}</p>
@@ -95,6 +113,35 @@ async function submit() {
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: .1em;
+}
+
+.login__pw-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.login__pw-input {
+  width: 100%;
+  padding-right: 36px;
+}
+
+.login__pw-toggle {
+  position: absolute;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.login__pw-toggle:hover {
+  color: var(--ink);
 }
 
 .login__error {

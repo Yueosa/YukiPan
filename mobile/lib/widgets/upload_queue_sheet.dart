@@ -27,33 +27,29 @@ class _UploadQueueSheet extends StatelessWidget {
       valueListenable: appState.uploadTick,
       builder: (ctx, tick, child) {
         final tasks = appState.uploads;
+        final activeCount = appState.activeUploadCount;
+        final retryableCount = tasks.where((t) => t.canRetry).length;
         return DraggableScrollableSheet(
-          initialChildSize: 0.6,
+          initialChildSize: 0.65,
           minChildSize: 0.35,
           maxChildSize: 0.9,
           expand: false,
           builder: (_, scrollCtrl) => Column(
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 10, 10),
+                padding: const EdgeInsets.fromLTRB(16, 14, 10, 8),
                 child: Row(
                   children: [
                     Text(
-                      '上传队列 (${tasks.length})',
+                      activeCount > 0
+                          ? '上传队列 ($activeCount 进行中 / 共 ${tasks.length})'
+                          : '上传队列 (${tasks.length})',
                       style: const TextStyle(
-                        fontSize: 16,
+                        fontSize: 15.5,
                         fontWeight: FontWeight.w800,
                       ),
                     ),
                     const Spacer(),
-                    if (tasks.any((t) =>
-                        t.phase == UploadTaskPhase.done ||
-                        t.phase == UploadTaskPhase.error ||
-                        t.phase == UploadTaskPhase.skipped))
-                      TextButton(
-                        onPressed: appState.clearFinishedUploads,
-                        child: const Text('清除已结束'),
-                      ),
                     IconButton(
                       icon: const Icon(Icons.close),
                       onPressed: () => Navigator.of(ctx).pop(),
@@ -61,6 +57,36 @@ class _UploadQueueSheet extends StatelessWidget {
                   ],
                 ),
               ),
+              if (tasks.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      if (retryableCount > 0)
+                        OutlinedButton.icon(
+                          onPressed: appState.retryAllFailedUploads,
+                          icon: const Icon(Icons.refresh, size: 15),
+                          label: Text('重试失败 ($retryableCount)'),
+                        ),
+                      if (activeCount > 0)
+                        OutlinedButton.icon(
+                          onPressed: appState.cancelAllUploads,
+                          icon: const Icon(Icons.stop_circle_outlined, size: 15),
+                          label: const Text('取消全部'),
+                        ),
+                      if (tasks.any((t) =>
+                          t.phase == UploadTaskPhase.done ||
+                          t.phase == UploadTaskPhase.error ||
+                          t.phase == UploadTaskPhase.skipped))
+                        TextButton(
+                          onPressed: appState.clearFinishedUploads,
+                          child: const Text('清除已结束'),
+                        ),
+                    ],
+                  ),
+                ),
               const Divider(),
               if (tasks.isEmpty)
                 const Expanded(
@@ -148,11 +174,18 @@ class _UploadQueueSheet extends StatelessWidget {
                                   tooltip: '取消',
                                   onPressed: () => appState.cancelUpload(t),
                                 )
-                              else
+                              else ...[
+                                if (t.canRetry)
+                                  IconButton(
+                                    icon: const Icon(Icons.refresh, size: 18),
+                                    tooltip: '重试',
+                                    onPressed: () => appState.retryUpload(t),
+                                  ),
                                 IconButton(
                                   icon: const Icon(Icons.close, size: 17),
                                   onPressed: () => appState.dismissUpload(t),
                                 ),
+                              ],
                             ],
                           ),
                           const SizedBox(height: 4),

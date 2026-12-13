@@ -33,78 +33,92 @@ fn probe_image_meta_sync(source: &Path) -> ImageProbe {
         .ok()
         .and_then(|r| r.with_guessed_format().ok())
         .and_then(|r| r.into_dimensions().ok());
+    let exif = parse_jpeg_exif(source);
+    // EXIF Orientation 5..=8 旋转了 90°/270°, 显示宽高需互换
+    let swap_xy = matches!(exif.orientation, Some(5..=8));
     let (width, height) = match dims {
-        Some((w, h)) if w > 0 && h > 0 => (
-            i32::try_from(w).ok(),
-            i32::try_from(h).ok(),
-        ),
+        Some((w, h)) if w > 0 && h > 0 => {
+            let (dw, dh) = if swap_xy { (h, w) } else { (w, h) };
+            (i32::try_from(dw).ok(), i32::try_from(dh).ok())
+        }
         _ => (None, None),
     };
-    let taken_at = parse_jpeg_exif_datetime(source);
     ImageProbe {
         width,
         height,
-        taken_at,
+        taken_at: exif.taken_at,
     }
 }
 
-/// 轻量纯 Rust JPEG EXIF DateTimeOriginal (0x9003) / DateTime (0x0132) 解析器，
-/// 仅读取文件前部 APP1 段（最多 128KB），零三方依赖且支持 II/MM 端序与 OffsetTimeOriginal。
-fn parse_jpeg_exif_datetime(path: &Path) -> Option<DateTime<Utc>> {
-    let mut f = std::fs::File::open(path).ok()?;
+#[derive(Debug, Default, Clone, Copy)]
+struct ExifQuick {
+    taken_at: Option<DateTime<Utc>>,
+    orientation: Option<u16>,
+}
+
+/// 轻量纯 Rust JPEG EXIF 解析器（Orientation 0x0112 + DateTimeOriginal 0x9003 / DateTime 0x0132），
+/// 仅读取文件前部 APP1 段（最多 256KB），零三方依赖且支持 II/MM 端序与 OffsetTimeOriginal。
+fn parse_jpeg_exif(path: &Path) -> ExifQuick {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return ExifQuick::default();
+    };
     let mut soi = [0u8; 2];
-    f.read_exact(&mut soi).ok()?;
-    if soi != [0xFF, 0xD8] {
-        return None;
+    if f.read_exact(&mut soi).is_err() || soi != [0xFF, 0xD8] {
+        return ExifQuick::default();
     }
 
-    // 扫描 JPEG 段直到 SOS (0xDA) 或 APP1 (0xE1)
     for _ in 0..64 {
         let mut marker = [0u8; 2];
         if f.read_exact(&mut marker).is_err() {
-            return None;
+            return ExifQuick::default();
         }
         while marker[0] == 0xFF && marker[1] == 0xFF {
             marker[0] = marker[1];
             let mut b = [0u8; 1];
-            f.read_exact(&mut b).ok()?;
+            if f.read_exact(&mut b).is_err() {
+                return ExifQuick::default();
+            }
             marker[1] = b[0];
         }
         if marker[0] != 0xFF {
-            return None;
+            return ExifQuick::default();
         }
         let code = marker[1];
         if code == 0xDA || code == 0xD9 {
-            return None;
+            return ExifQuick::default();
         }
         let mut len_bytes = [0u8; 2];
-        f.read_exact(&mut len_bytes).ok()?;
+        if f.read_exact(&mut len_bytes).is_err() {
+            return ExifQuick::default();
+        }
         let seg_len = u16::from_be_bytes(len_bytes) as usize;
         if seg_len < 2 {
-            return None;
+            return ExifQuick::default();
         }
         let payload_len = seg_len - 2;
-        if code == 0xE1 && payload_len >= 14 && payload_len <= 256 * 1024 {
+        if code == 0xE1 && (14..=256 * 1024).contains(&payload_len) {
             let mut buf = vec![0u8; payload_len];
-            f.read_exact(&mut buf).ok()?;
-            if buf.starts_with(b"Exif\0\0") {
-                return parse_tiff_exif_datetime(&buf[6..]);
+            if f.read_exact(&mut buf).is_err() {
+                return ExifQuick::default();
             }
-        } else {
-            f.seek(SeekFrom::Current(payload_len as i64)).ok()?;
+            if buf.starts_with(b"Exif\0\0") {
+                return parse_tiff_exif(&buf[6..]);
+            }
+        } else if f.seek(SeekFrom::Current(payload_len as i64)).is_err() {
+            return ExifQuick::default();
         }
     }
-    None
+    ExifQuick::default()
 }
 
-fn parse_tiff_exif_datetime(tiff: &[u8]) -> Option<DateTime<Utc>> {
+fn parse_tiff_exif(tiff: &[u8]) -> ExifQuick {
     if tiff.len() < 8 {
-        return None;
+        return ExifQuick::default();
     }
     let little = match &tiff[0..2] {
         b"II" => true,
         b"MM" => false,
-        _ => return None,
+        _ => return ExifQuick::default(),
     };
     let read_u16 = |off: usize| -> Option<u16> {
         let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
@@ -114,10 +128,12 @@ fn parse_tiff_exif_datetime(tiff: &[u8]) -> Option<DateTime<Utc>> {
         let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
         Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
     };
-    if read_u16(2)? != 42 {
-        return None;
+    if read_u16(2) != Some(42) {
+        return ExifQuick::default();
     }
-    let ifd0_off = read_u32(4)? as usize;
+    let Some(ifd0_off) = read_u32(4).map(|v| v as usize) else {
+        return ExifQuick::default();
+    };
 
     let read_ascii = |count: usize, val_field_off: usize| -> Option<String> {
         if count == 0 || count > 64 {
@@ -135,6 +151,7 @@ fn parse_tiff_exif_datetime(tiff: &[u8]) -> Option<DateTime<Utc>> {
 
     let mut exif_ifd_off: Option<usize> = None;
     let mut ifd0_dt: Option<String> = None;
+    let mut orientation: Option<u16> = None;
 
     if let Some(count) = read_u16(ifd0_off) {
         for i in 0..(count as usize).min(128) {
@@ -143,6 +160,13 @@ fn parse_tiff_exif_datetime(tiff: &[u8]) -> Option<DateTime<Utc>> {
             let Some(typ) = read_u16(entry + 2) else { break };
             let Some(cnt) = read_u32(entry + 4) else { break };
             match tag {
+                0x0112 if typ == 3 && cnt == 1 => {
+                    if let Some(o) = read_u16(entry + 8)
+                        && (1..=8).contains(&o)
+                    {
+                        orientation = Some(o);
+                    }
+                }
                 0x8769 if typ == 4 && cnt == 1 => {
                     exif_ifd_off = read_u32(entry + 8).map(|v| v as usize);
                 }
@@ -178,15 +202,34 @@ fn parse_tiff_exif_datetime(tiff: &[u8]) -> Option<DateTime<Utc>> {
         }
     }
 
-    let dt_str = orig_dt.or(digit_dt).or(ifd0_dt)?;
-    let naive = NaiveDateTime::parse_from_str(&dt_str, "%Y:%m:%d %H:%M:%S").ok()?;
-    if let Some(off_str) = tz_offset
-        && let Some(offset) = parse_exif_offset(&off_str)
-        && let Some(local) = naive.and_local_timezone(offset).single()
-    {
-        return Some(local.with_timezone(&Utc));
+    let taken_at = orig_dt.or(digit_dt).or(ifd0_dt).and_then(|dt_str| {
+        let naive = NaiveDateTime::parse_from_str(&dt_str, "%Y:%m:%d %H:%M:%S").ok()?;
+        if let Some(off_str) = tz_offset
+            && let Some(offset) = parse_exif_offset(&off_str)
+            && let Some(local) = naive.and_local_timezone(offset).single()
+        {
+            return Some(local.with_timezone(&Utc));
+        }
+        Some(naive.and_utc())
+    });
+
+    ExifQuick {
+        taken_at,
+        orientation,
     }
-    Some(naive.and_utc())
+}
+
+fn apply_exif_orientation(img: image::DynamicImage, orientation: Option<u16>) -> image::DynamicImage {
+    match orientation {
+        Some(2) => img.fliph(),
+        Some(3) => img.rotate180(),
+        Some(4) => img.flipv(),
+        Some(5) => img.rotate90().fliph(),
+        Some(6) => img.rotate90(),
+        Some(7) => img.rotate270().fliph(),
+        Some(8) => img.rotate270(),
+        _ => img,
+    }
 }
 
 fn parse_exif_offset(s: &str) -> Option<FixedOffset> {
@@ -297,6 +340,18 @@ impl BlobStore {
             warn!("删缩略图失败 ({public_name}): {e}");
         }
     }
+
+    /// 删私有缩略图缓存 (删无引用 blob 时连带); 不存在不算错。
+    pub fn remove_private_thumb(&self, sha256: &str) {
+        if sha256.len() < 2 {
+            return;
+        }
+        if let Err(e) = std::fs::remove_file(self.private_thumb_path(sha256))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!("删私有缩略图缓存失败 ({sha256}): {e}");
+        }
+    }
 }
 
 /// 缩略图文件名: 公开名去扩展名 + .webp (public_name 是 server 生成的 `<uuid>.<ext>`)。
@@ -314,9 +369,11 @@ fn thumb_file_name(public_name: &str) -> String {
 /// new_with_quality 在 image 0.25 被移除, 这是 workspace 锁 0.24.9 的原因。
 #[allow(deprecated)]
 fn make_thumb(source: &Path, target: &Path, max_edge: u32) -> image::ImageResult<()> {
+    let orientation = parse_jpeg_exif(source).orientation;
     let img = image::io::Reader::open(source)?
         .with_guessed_format()?
         .decode()?;
+    let img = apply_exif_orientation(img, orientation);
     let thumb = img.thumbnail(max_edge, max_edge);
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
@@ -433,35 +490,45 @@ mod repro {
         assert_eq!(probe.height, Some(200));
         assert_eq!(probe.taken_at, None);
 
-        // 构造极简小端 TIFF EXIF 载荷测试 DateTimeOriginal (0x9003) + OffsetTimeOriginal (+08:00)
+        // 构造极简小端 TIFF EXIF 载荷测试 Orientation(6) + DateTimeOriginal (0x9003) + OffsetTimeOriginal (+08:00)
         let mut tiff = Vec::new();
         tiff.extend_from_slice(b"II");
         tiff.extend_from_slice(&42u16.to_le_bytes());
         tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
-        // IFD0: 1 entry (ExifIFDPointer at 8+2+12+4 = 26)
-        tiff.extend_from_slice(&1u16.to_le_bytes());
+        // IFD0: 2 entries (Orientation=6, ExifIFDPointer at 8+2+24+4 = 38)
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
         tiff.extend_from_slice(&0x8769u16.to_le_bytes());
         tiff.extend_from_slice(&4u16.to_le_bytes());
         tiff.extend_from_slice(&1u32.to_le_bytes());
-        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&38u32.to_le_bytes());
         tiff.extend_from_slice(&0u32.to_le_bytes());
-        // ExifIFD at 26: 2 entries -> strings start at 26 + 2 + 24 + 4 = 56
-        let dt_bytes = b"2025:11:03 14:30:00\0"; // 20 bytes at 56
-        let tz_bytes = b"+08:00\0"; // 7 bytes at 76
+        // ExifIFD at 38: 2 entries -> strings start at 38 + 2 + 24 + 4 = 68
+        let dt_bytes = b"2025:11:03 14:30:00\0"; // 20 bytes at 68
+        let tz_bytes = b"+08:00\0"; // 7 bytes at 88
         tiff.extend_from_slice(&2u16.to_le_bytes());
         tiff.extend_from_slice(&0x9003u16.to_le_bytes());
         tiff.extend_from_slice(&2u16.to_le_bytes());
         tiff.extend_from_slice(&(dt_bytes.len() as u32).to_le_bytes());
-        tiff.extend_from_slice(&56u32.to_le_bytes());
+        tiff.extend_from_slice(&68u32.to_le_bytes());
         tiff.extend_from_slice(&0x9011u16.to_le_bytes());
         tiff.extend_from_slice(&2u16.to_le_bytes());
         tiff.extend_from_slice(&(tz_bytes.len() as u32).to_le_bytes());
-        tiff.extend_from_slice(&76u32.to_le_bytes());
+        tiff.extend_from_slice(&88u32.to_le_bytes());
         tiff.extend_from_slice(&0u32.to_le_bytes());
         tiff.extend_from_slice(dt_bytes);
         tiff.extend_from_slice(tz_bytes);
 
-        let dt = super::parse_tiff_exif_datetime(&tiff).unwrap();
-        assert_eq!(dt.to_rfc3339(), "2025-11-03T06:30:00+00:00");
+        let exif = super::parse_tiff_exif(&tiff);
+        assert_eq!(exif.orientation, Some(6));
+        assert_eq!(exif.taken_at.unwrap().to_rfc3339(), "2025-11-03T06:30:00+00:00");
+
+        // 旋转 90° 后横图 320x200 应变为竖图 200x320
+        let rotated = super::apply_exif_orientation(image::DynamicImage::ImageRgb8(img), exif.orientation);
+        assert_eq!((rotated.width(), rotated.height()), (200, 320));
     }
 }

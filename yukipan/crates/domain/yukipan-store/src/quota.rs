@@ -111,6 +111,83 @@ impl Store {
         .await?;
         row.map(|(n,)| n as u64).ok_or(StoreError::UsageUnderflow)
     }
+
+    /// 配额账本全量对账 (`yukipan quota reconcile`): 按三张实时引用表重算全部用户的三空间用量并写回 `usage`。
+    pub async fn reconcile_usage(&self) -> Result<Vec<QuotaReconcileReport>> {
+        let users: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT id, username FROM users ORDER BY created_at ASC")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut reports = Vec::with_capacity(users.len());
+        for (uid, username) in users {
+            let (priv_real,): (i64,) = sqlx::query_as(
+                "SELECT COALESCE(SUM(b.size), 0)::BIGINT
+                 FROM private_refs r JOIN blobs b ON b.sha256 = r.sha256
+                 WHERE r.user_id = $1",
+            )
+            .bind(uid)
+            .fetch_one(&self.pool)
+            .await?;
+            let (img_real,): (i64,) = sqlx::query_as(
+                "SELECT COALESCE(SUM(b.size), 0)::BIGINT
+                 FROM image_refs i
+                 JOIN albums a ON a.id = i.album_id
+                 JOIN blobs b ON b.sha256 = i.sha256
+                 WHERE a.user_id = $1",
+            )
+            .bind(uid)
+            .fetch_one(&self.pool)
+            .await?;
+            let (guest_real,): (i64,) = sqlx::query_as(
+                "SELECT COALESCE(SUM(size), 0)::BIGINT FROM guest_refs WHERE charged_to = $1",
+            )
+            .bind(uid)
+            .fetch_one(&self.pool)
+            .await?;
+
+            let priv_old = self.usage_get(uid, Space::Private).await?;
+            let img_old = self.usage_get(uid, Space::Images).await?;
+            let guest_old = self.usage_get(uid, Space::Guest).await?;
+
+            for (sp, real) in [
+                (Space::Private, priv_real),
+                (Space::Images, img_real),
+                (Space::Guest, guest_real),
+            ] {
+                sqlx::query(
+                    "INSERT INTO usage (user_id, space, used_bytes) VALUES ($1, $2, $3)
+                     ON CONFLICT (user_id, space) DO UPDATE SET used_bytes = EXCLUDED.used_bytes",
+                )
+                .bind(uid)
+                .bind(sp.as_str())
+                .bind(real)
+                .execute(&self.pool)
+                .await?;
+            }
+            reports.push(QuotaReconcileReport {
+                username,
+                private_before: priv_old,
+                private_after: priv_real as u64,
+                images_before: img_old,
+                images_after: img_real as u64,
+                guest_before: guest_old,
+                guest_after: guest_real as u64,
+            });
+        }
+        Ok(reports)
+    }
+}
+
+/// 单个用户的配额对账明细。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaReconcileReport {
+    pub username: String,
+    pub private_before: u64,
+    pub private_after: u64,
+    pub images_before: u64,
+    pub images_after: u64,
+    pub guest_before: u64,
+    pub guest_after: u64,
 }
 
 impl BlobStore {

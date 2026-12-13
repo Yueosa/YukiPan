@@ -75,6 +75,12 @@ android {
 
     buildTypes {
         release {
+            val requireSigning = System.getenv("REQUIRE_RELEASE_SIGNING") == "true"
+            if (requireSigning && !hasReleaseSigning) {
+                throw GradleException(
+                    "REQUIRE_RELEASE_SIGNING=true but Android release keystore secrets are missing!"
+                )
+            }
             signingConfig = if (hasReleaseSigning) {
                 println("YukiPan Android: using release signing keystore (${releaseStoreFile!!.name})")
                 signingConfigs.getByName("release")

@@ -289,13 +289,15 @@ impl BlobStore {
             }
         }
 
-        // 库行优先判重: 已有行说明内容已收编, 直接丢 tmp。
+        // 库行优先判重: 已有行且盘上文件完好时直接去重丢 tmp；若盘上文件意外缺失则继续落盘自愈。
         let existing: Option<(i64,)> =
             sqlx::query_as("SELECT size FROM blobs WHERE sha256 = $1")
                 .bind(&sha256)
                 .fetch_optional(&self.pool)
                 .await?;
-        if let Some((size,)) = existing {
+        if let Some((size,)) = existing
+            && self.blob_file_path(&sha256).exists()
+        {
             let _ = std::fs::remove_file(&tmp);
             return Ok(IngestOutcome {
                 sha256,
@@ -421,14 +423,100 @@ impl BlobStore {
             return Ok(false);
         }
         let path = self.blob_file_path(sha256);
-        if let Err(e) = spawn_blocking(move || std::fs::remove_file(path))
-            .await
-            .expect("删文件线程 panic")
+        let thumb_path = self.private_thumb_path(sha256);
+        if let Err(e) = spawn_blocking(move || {
+            let _ = std::fs::remove_file(thumb_path);
+            std::fs::remove_file(path)
+        })
+        .await
+        .expect("删文件线程 panic")
             && e.kind() != ErrorKind::NotFound
         {
             warn!("删除 blob 文件失败 ({sha256}): {e} (留孤儿文件, 不影响一致性)");
         }
         Ok(true)
+    }
+
+    /// 删除库中全部无引用的 blob 行及其磁盘文件与私有缩略图缓存 (`yukipan gc` 用)。
+    pub async fn purge_unreferenced_blobs(&self) -> Result<u64> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "DELETE FROM blobs b
+             WHERE NOT EXISTS (SELECT 1 FROM private_refs r WHERE r.sha256 = b.sha256)
+               AND NOT EXISTS (SELECT 1 FROM image_refs i WHERE i.sha256 = b.sha256)
+               AND NOT EXISTS (SELECT 1 FROM guest_refs g WHERE g.sha256 = b.sha256)
+             RETURNING b.sha256",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let count = rows.len() as u64;
+        for (sha,) in rows {
+            let path = self.blob_file_path(&sha);
+            let thumb = self.private_thumb_path(&sha);
+            let _ = spawn_blocking(move || {
+                let _ = std::fs::remove_file(thumb);
+                let _ = std::fs::remove_file(path);
+            })
+            .await;
+        }
+        Ok(count)
+    }
+
+    /// 列出库中全部有效 blob sha256（用于磁盘孤儿文件 GC）。
+    pub async fn list_all_blob_hashes(&self) -> Result<std::collections::HashSet<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT sha256 FROM blobs")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(|(s,)| s).collect())
+    }
+
+    /// 按关键词搜索当前用户的私有文件（可选限定在某个前缀目录下），按路径升序返回。
+    pub async fn search_private_refs(
+        &self,
+        user_id: Uuid,
+        dir_prefix: Option<&str>,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<PrivateRef>> {
+        let escaped_q = query
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let q_pat = format!("%{escaped_q}%");
+        let prefix_pat = dir_prefix
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| {
+                let esc = p
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("{esc}/%")
+            });
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT r.path, r.sha256, b.size
+             FROM private_refs r
+             JOIN blobs b ON b.sha256 = r.sha256
+             WHERE r.user_id = $1
+               AND ($2::text IS NULL OR r.path LIKE $2 ESCAPE '\\')
+               AND r.path ILIKE $3 ESCAPE '\\'
+             ORDER BY r.path ASC
+             LIMIT $4",
+        )
+        .bind(user_id)
+        .bind(&prefix_pat)
+        .bind(&q_pat)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(path, sha256, size)| PrivateRef {
+                path,
+                sha256,
+                size: size as u64,
+            })
+            .collect())
     }
 }
 

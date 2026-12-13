@@ -28,8 +28,11 @@ pub async fn connect(database_url: &str) -> Result<PgPool, DbError> {
 }
 
 /// 执行尚未应用的迁移。
+/// 开启 `ignore_missing`: 二进制临时回滚到旧版本时，库中存在的新增迁移记录不会导致服务启动崩溃。
 pub async fn migrate(pool: &PgPool) -> Result<(), DbError> {
-    sqlx::migrate!("./migrations").run(pool).await?;
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator.run(pool).await?;
     Ok(())
 }
 

@@ -1,4 +1,5 @@
-import 'package:dio/dio.dart';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -11,6 +12,15 @@ import '../theme.dart';
 import 'cloud_dir_picker_dialog.dart';
 
 const int _kMaxGuestFileBytes = 50 * 1024 * 1024;
+
+const _kIncomingGuestTtls = <(String, String)>[
+  ('30m', '30 分钟'),
+  ('1h', '1 小时'),
+  ('6h', '6 小时'),
+  ('24h', '24 小时'),
+  ('3d', '3 天'),
+  ('7d', '7 天'),
+];
 
 /// Android 系统「分享到 YukiPan」接收弹窗：
 /// 支持一键上传到私有存储（可视化选择云端目录）、公开图床（可选/新建相册与标签）或访客空间（已登录可绑定/新建命名密钥，未登录使用 8 位访客密钥）。
@@ -61,7 +71,7 @@ class _IncomingShareSheetState extends State<_IncomingShareSheet> {
   // 已登录用户上传到访客空间时的密钥绑定选项
   _AdminGuestKeyMode _adminKeyMode = _AdminGuestKeyMode.none;
   String? _selectedGuestKeyId;
-  String _newKeyTtl = '1h';
+  String _newKeyTtl = '24h';
   final _newKeyNoteCtrl = TextEditingController();
 
   // 未登录用户临时密钥输入
@@ -137,9 +147,11 @@ class _IncomingShareSheetState extends State<_IncomingShareSheet> {
           rawItems: widget.items,
         );
         if (mounted && summary != null) {
-          Navigator.of(context).pop();
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('已上传到私有存储：${summary.describe()}')),
+          final nav = Navigator.of(context);
+          final messenger = ScaffoldMessenger.of(context);
+          nav.pop();
+          messenger.showSnackBar(
+            SnackBar(content: Text('私有存储：${summary.describe()}')),
           );
         }
       } else if (_dest == _ShareDest.gallery) {
@@ -164,9 +176,11 @@ class _IncomingShareSheetState extends State<_IncomingShareSheet> {
           tags: tags,
         );
         if (mounted && summary != null) {
-          Navigator.of(context).pop();
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('已上传到图床：${summary.describe()}')),
+          final nav = Navigator.of(context);
+          final messenger = ScaffoldMessenger.of(context);
+          nav.pop();
+          messenger.showSnackBar(
+            SnackBar(content: Text('公开图床：${summary.describe()}')),
           );
         }
       } else if (widget.appState.isLoggedIn) {
@@ -205,80 +219,76 @@ class _IncomingShareSheetState extends State<_IncomingShareSheet> {
       createdKeyCode = created.code;
     }
 
-    final uploadedUrls = <String>[];
+    final valid = <LocalUploadItem>[];
     var skippedLarge = 0;
-    var failed = 0;
-
     for (final item in widget.items) {
       if (item.size > _kMaxGuestFileBytes) {
         skippedLarge++;
-        continue;
-      }
-      final task = widget.appState.addUploadTask(
-        displayName: item.name,
-        spaceLabel: '访客',
-        size: item.size,
-      );
-      task.phase = UploadTaskPhase.uploading;
-      task.cancelToken = CancelToken();
-      widget.appState.notifyUploadUpdate();
-      try {
-        final res = await widget.appState.api.adminUploadGuest(
-          localPath: item.localPath,
-          filename: item.name,
-          keyId: bindKeyId,
-          cancelToken: task.cancelToken,
-          onProgress: (s, t) {
-            if (t > 0) {
-              task.progress = s / t;
-              widget.appState.notifyUploadUpdate();
-            }
-          },
-        );
-        task.phase = UploadTaskPhase.done;
-        task.progress = 1.0;
-        widget.appState.notifyUploadUpdate();
-        uploadedUrls.add(widget.appState.api.absoluteUrl(res.url));
-      } catch (e) {
-        task.phase = UploadTaskPhase.error;
-        task.error = e.toString();
-        widget.appState.notifyUploadUpdate();
-        failed++;
+      } else {
+        valid.add(item);
       }
     }
+    if (valid.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('文件超过访客 50MB 限制，未上传')),
+        );
+      }
+      return;
+    }
 
-    widget.appState.bumpGuestRevision();
-    await widget.appState.refreshQuota();
+    final queueItems = valid.map((item) {
+      return (
+        displayName: item.name,
+        size: item.size,
+        run: (UploadTask task) async {
+          await widget.appState.api.adminUploadGuest(
+            localPath: item.localPath,
+            filename: item.name,
+            keyId: bindKeyId,
+            cancelToken: task.cancelToken,
+            onProgress: (s, t) {
+              if (t > 0) {
+                task.progress = s / t;
+                widget.appState.notifyUploadUpdate();
+              }
+            },
+          );
+        },
+      );
+    }).toList();
+
+    widget.appState.enqueueUploadTasks(
+      spaceLabel: '访客',
+      items: queueItems,
+      onBatchDone: () {
+        widget.appState.bumpGuestRevision();
+        unawaited(widget.appState.refreshQuota());
+      },
+    );
+
+    if (createdKeyCode != null) {
+      await Clipboard.setData(
+        ClipboardData(text: groupGuestCode(createdKeyCode)),
+      );
+    }
 
     if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
     Navigator.of(context).pop();
-    if (uploadedUrls.isNotEmpty) {
-      final clipText = createdKeyCode != null
-          ? '访客密钥：${groupGuestCode(createdKeyCode)}\n${uploadedUrls.join('\n')}'
-          : uploadedUrls.join('\n');
-      await Clipboard.setData(ClipboardData(text: clipText));
-      if (!mounted) return;
-      final extra = <String>[];
-      if (createdKeyCode != null) extra.add('新密钥 ${groupGuestCode(createdKeyCode)}');
-      if (skippedLarge > 0) extra.add('跳过 $skippedLarge 个超50MB文件');
-      if (failed > 0) extra.add('失败 $failed 个');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '已上传 ${uploadedUrls.length} 个到访客空间，链接已复制'
-            '${extra.isEmpty ? '' : '（${extra.join('，')}）'}',
-          ),
-        ),
-      );
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(skippedLarge > 0
-              ? '文件超过访客 50MB 限制，未上传'
-              : '上传失败 ($failed 个)'),
-        ),
-      );
+    final extra = <String>[];
+    if (createdKeyCode != null) {
+      extra.add('新密钥 ${groupGuestCode(createdKeyCode)} 已复制');
     }
+    if (skippedLarge > 0) extra.add('跳过 $skippedLarge 个超50MB');
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          '已加入访客上传队列 ${valid.length} 个（3 路并发）'
+          '${extra.isEmpty ? '' : '（${extra.join('，')}）'}',
+        ),
+      ),
+    );
   }
 
   Future<void> _uploadGuestWithKey() async {
@@ -292,86 +302,67 @@ class _IncomingShareSheetState extends State<_IncomingShareSheet> {
     final (exp, note) = await widget.appState.api.verifyGuestKey(code);
     await widget.appState.saveGuestKey(code, exp, note: note);
 
-    final uploadedUrls = <String>[];
+    final valid = <LocalUploadItem>[];
     var skippedLarge = 0;
-    var failed = 0;
-    var keyExpired = false;
-
     for (final item in widget.items) {
       if (item.size > _kMaxGuestFileBytes) {
         skippedLarge++;
-        continue;
+      } else {
+        valid.add(item);
       }
-      final task = widget.appState.addUploadTask(
-        displayName: item.name,
-        spaceLabel: '访客',
-        size: item.size,
-      );
-      task.phase = UploadTaskPhase.uploading;
-      task.cancelToken = CancelToken();
-      widget.appState.notifyUploadUpdate();
-      try {
-        final res = await widget.appState.api.uploadGuest(
-          keyCode: code,
-          localPath: item.localPath,
-          filename: item.name,
-          cancelToken: task.cancelToken,
-          onProgress: (s, t) {
-            if (t > 0) {
-              task.progress = s / t;
-              widget.appState.notifyUploadUpdate();
-            }
-          },
+    }
+    if (valid.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('文件超过访客 50MB 限制，未上传')),
         );
-        task.phase = UploadTaskPhase.done;
-        task.progress = 1.0;
-        widget.appState.notifyUploadUpdate();
-        uploadedUrls.add(widget.appState.api.absoluteUrl(res.url));
-      } on ApiException catch (e) {
-        task.phase = UploadTaskPhase.error;
-        task.error = e.message;
-        widget.appState.notifyUploadUpdate();
-        failed++;
-        if (e.status == 403) {
-          keyExpired = true;
-          await widget.appState.clearGuestKey();
-          break;
-        }
-      } catch (e) {
-        task.phase = UploadTaskPhase.error;
-        task.error = e.toString();
-        widget.appState.notifyUploadUpdate();
-        failed++;
       }
+      return;
     }
 
-    widget.appState.bumpGuestRevision();
+    final queueItems = valid.map((item) {
+      return (
+        displayName: item.name,
+        size: item.size,
+        run: (UploadTask task) async {
+          try {
+            await widget.appState.api.uploadGuest(
+              keyCode: code,
+              localPath: item.localPath,
+              filename: item.name,
+              cancelToken: task.cancelToken,
+              onProgress: (s, t) {
+                if (t > 0) {
+                  task.progress = s / t;
+                  widget.appState.notifyUploadUpdate();
+                }
+              },
+            );
+          } on ApiException catch (e) {
+            if (e.status == 403) {
+              await widget.appState.clearGuestKey();
+            }
+            rethrow;
+          }
+        },
+      );
+    }).toList();
+
+    widget.appState.enqueueUploadTasks(
+      spaceLabel: '访客',
+      items: queueItems,
+      onBatchDone: () => widget.appState.bumpGuestRevision(),
+    );
+
     if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
     Navigator.of(context).pop();
-    if (uploadedUrls.isNotEmpty) {
-      await Clipboard.setData(ClipboardData(text: uploadedUrls.join('\n')));
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '已上传 ${uploadedUrls.length} 个到访客空间，链接已复制'
-            '${failed > 0 ? '（失败 $failed 个）' : ''}',
-          ),
-        ),
-      );
-    } else if (keyExpired) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('访客密钥已失效或被吊销')),
-      );
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(skippedLarge > 0
-              ? '文件超过访客 50MB 限制，未上传'
-              : '上传失败 ($failed 个)'),
-        ),
-      );
-    }
+    final skipNote = skippedLarge > 0 ? '，跳过 $skippedLarge 个超50MB' : '';
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('已加入访客上传队列 ${valid.length} 个$skipNote（3 路并发）'),
+      ),
+    );
   }
 
   @override
@@ -592,13 +583,14 @@ class _IncomingShareSheetState extends State<_IncomingShareSheet> {
                 ),
                 const SizedBox(height: 8),
                 Wrap(
-                  spacing: 8,
+                  spacing: 6,
+                  runSpacing: 6,
                   children: [
-                    for (final pair in const [('30m', '30 分钟'), ('1h', '1 小时'), ('24h', '24 小时')])
+                    for (final pair in _kIncomingGuestTtls)
                       ChoiceChip(
                         label: Text(pair.$2),
                         selected: _newKeyTtl == pair.$1,
-                        onSelected: (_) => setState(() => _newKeyTtl = pair.$1),
+                        onSelected: (v) => setState(() => _newKeyTtl = pair.$1),
                       ),
                   ],
                 ),

@@ -12,13 +12,14 @@ mod quota;
 mod thumbs;
 
 pub use blob::{BlobStore, IngestOutcome, PrivateRef};
-pub use guest::{GuestRef, finish_guest_ref_delete, sweep_expired_guests};
+pub use guest::{GuestListFilter, GuestRef, finish_guest_ref_delete, sweep_expired_guests};
 pub use guest_key::{CODE_LEN, GuestKey, normalize_code};
 pub use image::{
-    Album, AlbumSummary, BatchImagePatch, ImageListFilter, ImageMetaPatch, ImageOrientation,
-    ImageRef, ImageSort, MonthBucket, TagSummary, normalize_tag_name, parse_month_range,
+    Album, AlbumDeleteMode, AlbumMetaPatch, AlbumSummary, BatchImagePatch, ImageListFilter,
+    ImageMetaPatch, ImageOrientation, ImageRef, ImageSort, MonthBucket, TagSummary,
+    normalize_tag_name, parse_month_range,
 };
-pub use quota::{Space, disk_free};
+pub use quota::{QuotaReconcileReport, Space, disk_free};
 pub use thumbs::{ImageProbe, THUMB_MAX_EDGE, probe_image_meta};
 
 /// 共享 SELECT 常量与过滤条件只拼编译期常量, 用户输入全部走绑定参数 (文档第 5 章),
@@ -46,6 +47,17 @@ pub struct Store {
 pub struct User {
     pub id: Uuid,
     pub username: String,
+}
+
+/// 活跃登录会话视图（用于多设备会话管理）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: Uuid,
+    pub ip_address: String,
+    pub user_agent: String,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
 }
 
 /// 域操作错误。
@@ -116,6 +128,54 @@ impl Store {
         Self { pool }
     }
 
+    /// 探活数据库连接 (`GET /api/health` 用)。
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 列出全部用户（CLI `user list` 用）。
+    pub async fn list_users(&self) -> Result<Vec<(User, DateTime<Utc>)>> {
+        let rows = sqlx::query_as::<_, (Uuid, String, DateTime<Utc>)>(
+            "SELECT id, username, created_at FROM users ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, username, ts)| (User { id, username }, ts))
+            .collect())
+    }
+
+    /// 修改密码（Argon2id 哈希落库）。
+    pub async fn update_password(&self, user_id: Uuid, new_password: &str) -> Result<()> {
+        let hash = hash_password(new_password).await?;
+        sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+            .bind(user_id)
+            .bind(hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 按用户名重置密码（CLI `user passwd` 用），返回用户是否存在。
+    pub async fn set_password_by_username(
+        &self,
+        username: &str,
+        new_password: &str,
+    ) -> Result<bool> {
+        let hash = hash_password(new_password).await?;
+        let n = sqlx::query("UPDATE users SET password_hash = $2 WHERE username = $1")
+            .bind(username)
+            .bind(hash)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n > 0)
+    }
+
     /// 建用户, 密码以 argon2id 哈希落库。
     pub async fn create_user(&self, username: &str, password: &str) -> Result<User> {
         let hash = hash_password(password).await?;
@@ -159,35 +219,117 @@ impl Store {
 
     /// 开会话, 返回会话 id (即 cookie 里的令牌)。
     pub async fn create_session(&self, user_id: Uuid, ttl: Duration) -> Result<Uuid> {
+        self.create_session_with_meta(user_id, ttl, "", "").await
+    }
+
+    /// 开会话并记录客户端 IP 与 User-Agent（多设备会话管理用）。
+    pub async fn create_session_with_meta(
+        &self,
+        user_id: Uuid,
+        ttl: Duration,
+        ip_address: &str,
+        user_agent: &str,
+    ) -> Result<Uuid> {
         let expires_at = Utc::now() + ttl;
+        let ua: String = user_agent.chars().take(240).collect();
         let (id,): (Uuid,) = sqlx::query_as(
-            "INSERT INTO sessions (user_id, expires_at) VALUES ($1, $2) RETURNING id",
+            "INSERT INTO sessions (user_id, expires_at, ip_address, user_agent, last_seen_at)
+             VALUES ($1, $2, $3, $4, now())
+             RETURNING id",
         )
         .bind(user_id)
         .bind(expires_at)
+        .bind(ip_address)
+        .bind(&ua)
         .fetch_one(&self.pool)
         .await?;
         Ok(id)
     }
 
-    /// 按令牌取会话用户; 不存在或已过期返回 `Ok(None)`, 过期行顺带删除。
+    /// 按令牌取会话用户; 不存在或已过期返回 `Ok(None)`, 过期行顺带删除;
+    /// 有效会话按 60s 节流刷新 `last_seen_at`。
     pub async fn resolve_session(&self, token: Uuid) -> Result<Option<User>> {
-        let row = sqlx::query_as::<_, (Uuid, String, DateTime<Utc>)>(
-            "SELECT u.id, u.username, s.expires_at
+        let row = sqlx::query_as::<_, (Uuid, String, DateTime<Utc>, DateTime<Utc>)>(
+            "SELECT u.id, u.username, s.expires_at, s.last_seen_at
              FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.id = $1",
         )
         .bind(token)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((id, username, expires_at)) = row else {
+        let Some((id, username, expires_at, last_seen_at)) = row else {
             return Ok(None);
         };
-        if expires_at <= Utc::now() {
+        let now = Utc::now();
+        if expires_at <= now {
             self.delete_session(token).await?;
             return Ok(None);
         }
+        if (now - last_seen_at).num_seconds() >= 60 {
+            let _ = sqlx::query("UPDATE sessions SET last_seen_at = now() WHERE id = $1")
+                .bind(token)
+                .execute(&self.pool)
+                .await;
+        }
         Ok(Some(User { id, username }))
+    }
+
+    /// 列出用户当前有效会话（最近活跃在前）。
+    pub async fn list_sessions(&self, user_id: Uuid) -> Result<Vec<SessionInfo>> {
+        let rows = sqlx::query_as::<
+            _,
+            (Uuid, String, String, DateTime<Utc>, DateTime<Utc>, DateTime<Utc>),
+        >(
+            "SELECT id, ip_address, user_agent, created_at, last_seen_at, expires_at
+             FROM sessions
+             WHERE user_id = $1 AND expires_at > now()
+             ORDER BY last_seen_at DESC, created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| SessionInfo {
+                id: r.0,
+                ip_address: r.1,
+                user_agent: r.2,
+                created_at: r.3,
+                last_seen_at: r.4,
+                expires_at: r.5,
+            })
+            .collect())
+    }
+
+    /// 踢下线单个指定会话（限本人）。
+    pub async fn revoke_session(&self, user_id: Uuid, session_id: Uuid) -> Result<bool> {
+        let n = sqlx::query("DELETE FROM sessions WHERE id = $1 AND user_id = $2")
+            .bind(session_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n > 0)
+    }
+
+    /// 踢下线除当前会话外的全部其他设备会话。
+    pub async fn revoke_other_sessions(&self, user_id: Uuid, keep_session_id: Uuid) -> Result<u64> {
+        let n = sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id <> $2")
+            .bind(user_id)
+            .bind(keep_session_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n)
+    }
+
+    /// 清理全部已过期会话行（后台清扫任务与 GC 用）。
+    pub async fn sweep_expired_sessions(&self) -> Result<u64> {
+        let n = sqlx::query("DELETE FROM sessions WHERE expires_at <= now()")
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(n)
     }
 
     /// 删会话 (登出)。

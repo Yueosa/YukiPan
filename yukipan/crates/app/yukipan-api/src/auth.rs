@@ -7,7 +7,7 @@ use axum::extract::{FromRequestParts, State};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
-use chrono::Duration as ChronoDuration;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use yukipan_store::User;
@@ -75,7 +75,17 @@ pub async fn login(
     };
     state.limiter.clear(&fail_key).await;
     let ttl = ChronoDuration::hours(state.config.session_ttl_hours as i64);
-    let token = state.store.create_session(user.id, ttl).await?;
+    let ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(256)
+        .collect::<String>();
+    let token = state
+        .store
+        .create_session_with_meta(user.id, ttl, &ip.to_string(), &ua)
+        .await?;
     let max_age_secs = state.config.session_ttl_hours.saturating_mul(3600);
     // HttpOnly + SameSite=Lax 挡 XSS 取 cookie 与跨站携带; 带 Max-Age 避免关闭浏览器即掉登录。
     let cookie = Cookie::parse(format!(
@@ -126,7 +136,126 @@ pub async fn me(user: AuthUser) -> Json<Envelope<UserInfo>> {
     Json(Envelope::ok(user.0.into()))
 }
 
-/// 可选鉴权检查 (供 SSE `/api/events` 判定连接是否已登录，异常一律视作未登录)。
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordReq {
+    old_password: String,
+    new_password: String,
+    revoke_others: Option<bool>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ChangePasswordResp {
+    pub revoked_others: u64,
+}
+
+/// `POST /api/auth/password` — 修改当前登录账号密码（校验旧密码，可选吊销其他设备会话）。
+pub async fn change_password(
+    sess: AuthSession,
+    State(state): State<AppState>,
+    Json(req): Json<ChangePasswordReq>,
+) -> Result<Json<Envelope<ChangePasswordResp>>, ApiError> {
+    if req.old_password.is_empty() {
+        return Err(ApiError::bad_request("请输入当前密码"));
+    }
+    if req.new_password.len() < 6 {
+        return Err(ApiError::bad_request("新密码长度至少 6 位"));
+    }
+    if req.new_password.len() > 256 {
+        return Err(ApiError::bad_request("新密码过长"));
+    }
+    let ok = state
+        .store
+        .verify_login(&sess.user.username, &req.old_password)
+        .await?
+        .is_some();
+    if !ok {
+        return Err(ApiError::bad_request("当前密码不正确"));
+    }
+    state
+        .store
+        .update_password(sess.user.id, &req.new_password)
+        .await?;
+    let revoked_others = if req.revoke_others.unwrap_or(true) {
+        state
+            .store
+            .revoke_other_sessions(sess.user.id, sess.token)
+            .await?
+    } else {
+        0
+    };
+    Ok(Json(Envelope::ok(ChangePasswordResp { revoked_others })))
+}
+
+/// 活跃登录会话视图（前端设备管理用）。
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SessionView {
+    pub id: Uuid,
+    pub ip_address: String,
+    pub user_agent: String,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub is_current: bool,
+}
+
+/// `GET /api/auth/sessions` — 列出当前账号全部未过期登录会话。
+pub async fn list_sessions(
+    sess: AuthSession,
+    State(state): State<AppState>,
+) -> Result<Json<Envelope<Vec<SessionView>>>, ApiError> {
+    let items = state
+        .store
+        .list_sessions(sess.user.id)
+        .await?
+        .into_iter()
+        .map(|s| SessionView {
+            is_current: s.id == sess.token,
+            id: s.id,
+            ip_address: s.ip_address,
+            user_agent: s.user_agent,
+            created_at: s.created_at,
+            last_seen_at: s.last_seen_at,
+            expires_at: s.expires_at,
+        })
+        .collect();
+    Ok(Json(Envelope::ok(items)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevokeSessionReq {
+    id: Option<Uuid>,
+    others_only: Option<bool>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct RevokeSessionResp {
+    pub revoked: u64,
+}
+
+/// `POST /api/auth/sessions/revoke` — 注销指定设备会话或除当前外全部其他设备会话。
+pub async fn revoke_session(
+    sess: AuthSession,
+    State(state): State<AppState>,
+    Json(req): Json<RevokeSessionReq>,
+) -> Result<Json<Envelope<RevokeSessionResp>>, ApiError> {
+    if req.others_only.unwrap_or(false) {
+        let revoked = state
+            .store
+            .revoke_other_sessions(sess.user.id, sess.token)
+            .await?;
+        return Ok(Json(Envelope::ok(RevokeSessionResp { revoked })));
+    }
+    let Some(id) = req.id else {
+        return Err(ApiError::bad_request("请指定要注销的会话"));
+    };
+    let ok = state.store.revoke_session(sess.user.id, id).await?;
+    if !ok {
+        return Err(ApiError::not_found("会话不存在或已失效"));
+    }
+    Ok(Json(Envelope::ok(RevokeSessionResp { revoked: 1 })))
+}
+
+/// 可选鉴权检查 (供 SSE `/api/events` 与公开视图判定连接是否已登录，异常一律视作未登录)。
 pub async fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
     let jar = CookieJar::from_headers(headers);
     let Some(token) = extract_session_token(headers, &jar) else {
@@ -135,10 +264,13 @@ pub async fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
     matches!(state.store.resolve_session(token).await, Ok(Some(_)))
 }
 
-/// 鉴权提取器: 无 cookie / Bearer 令牌非法 / 会话过期一律 401。
-pub struct AuthUser(pub User);
+/// 鉴权提取器（附带当前会话令牌）：供改密、会话列表与远程踢人接口使用。
+pub struct AuthSession {
+    pub user: User,
+    pub token: Uuid,
+}
 
-impl FromRequestParts<AppState> for AuthUser {
+impl FromRequestParts<AppState> for AuthSession {
     type Rejection = ApiError;
 
     async fn from_request_parts(
@@ -153,7 +285,22 @@ impl FromRequestParts<AppState> for AuthUser {
             .resolve_session(token)
             .await?
             .ok_or_else(|| ApiError::unauthorized("未登录或会话已过期"))?;
-        Ok(Self(user))
+        Ok(Self { user, token })
+    }
+}
+
+/// 鉴权提取器: 无 cookie / Bearer 令牌非法 / 会话过期一律 401。
+pub struct AuthUser(pub User);
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let sess = AuthSession::from_request_parts(parts, state).await?;
+        Ok(Self(sess.user))
     }
 }
 

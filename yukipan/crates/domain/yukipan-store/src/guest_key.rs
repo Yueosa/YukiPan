@@ -219,6 +219,57 @@ impl BlobStore {
         .await?;
         Ok(rows.into_iter().map(crate::guest::row_to_guest).collect())
     }
+
+    /// 延长未吊销密钥的有效期（在 `max(expires_at, now)` 基础上追加 `ttl`），并同步延长名下全部绑定文件的到期时间。
+    pub async fn extend_guest_key(&self, id: Uuid, ttl: Duration) -> Result<GuestKey> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query_as::<_, KeyRow>(crate::sql_safe(format!(
+            "{KEY_SELECT} WHERE id = $1 FOR UPDATE"
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(key) = row.map(row_to_key) else {
+            return Err(StoreError::GuestKeyNotFound);
+        };
+        if key.revoked_at.is_some() {
+            return Err(StoreError::GuestKeyRevoked);
+        }
+        let base = if key.expires_at > Utc::now() {
+            key.expires_at
+        } else {
+            Utc::now()
+        };
+        let next_exp = base + ttl;
+        let updated = sqlx::query_as::<_, KeyRow>(
+            "UPDATE guest_keys SET expires_at = $2 WHERE id = $1
+             RETURNING id, code, note, created_at, expires_at, revoked_at",
+        )
+        .bind(id)
+        .bind(next_exp)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE guest_refs SET expires_at = $2 WHERE key_id = $1")
+            .bind(id)
+            .bind(next_exp)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(row_to_key(updated))
+    }
+
+    /// 清理已过期或已吊销且名下已无文件的历史密钥，返回清理条数。
+    pub async fn prune_inactive_guest_keys(&self) -> Result<u64> {
+        let n = sqlx::query(
+            "DELETE FROM guest_keys k
+             WHERE (k.revoked_at IS NOT NULL OR k.expires_at <= now())
+               AND NOT EXISTS (SELECT 1 FROM guest_refs r WHERE r.key_id = k.id)",
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n)
+    }
 }
 
 #[cfg(test)]

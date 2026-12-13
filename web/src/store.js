@@ -7,6 +7,10 @@ export const auth = reactive({
   ready: false,
 })
 
+export const ui = reactive({
+  accountModalOpen: false,
+})
+
 // SSE 实时同步 revision 计数器：各视图 watch 对应空间后静默刷新
 export const syncRev = reactive({
   photos: 0,

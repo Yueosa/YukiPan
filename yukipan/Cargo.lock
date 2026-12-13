@@ -2519,6 +2519,7 @@ dependencies = [
  "axum",
  "axum-extra",
  "chrono",
+ "crc32fast",
  "image",
  "serde",
  "serde_json",
